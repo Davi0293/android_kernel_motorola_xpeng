@@ -301,9 +301,36 @@ struct msm_gem_address_space *msm_kms_init_aspace(struct drm_device *dev)
 	return aspace;
 }
 
+/*
+ * xpeng: GPU-only DRM device on a dummy "msm" master (no MDP/DPU/MDSS, the
+ * display is the vendor SDE driver). The IOMMU then belongs to the GPU node;
+ * the master is bound before the GPU component, so look at the DT.
+ */
+static bool msm_headless_gpu_has_iommu(struct drm_device *dev)
+{
+	static const struct of_device_id gpu_match[] = {
+		{ .compatible = "qcom,adreno" },
+		{ },
+	};
+	struct device_node *np;
+	bool ret;
+
+	if (dev->dev->of_node)
+		return false;
+
+	np = of_find_matching_node(NULL, gpu_match);
+	ret = np && of_device_is_available(np) && of_property_present(np, "iommus");
+	of_node_put(np);
+
+	return ret;
+}
+
 bool msm_use_mmu(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
+
+	if (msm_headless_gpu_has_iommu(dev))
+		return true;
 
 	/*
 	 * a2xx comes with its own MMU

@@ -21,6 +21,8 @@
 #include "msm_gem.h"
 #include "msm_mmu.h"
 
+bool msm_gem_eviction_enabled(void);	/* msm_gem_shrinker.c */
+
 static u64 address_space_size = 0;
 MODULE_PARM_DESC(address_space_size, "Override for size of processes private GPU address space");
 module_param(address_space_size, ullong, 0600);
@@ -250,10 +252,63 @@ u64 adreno_private_address_space_size(struct msm_gpu *gpu)
 #define ARM_SMMU_FSR_PF			BIT(3)
 #define ARM_SMMU_FSR_EF			BIT(4)
 
+/*
+ * xpeng debug (8xx userspace): name the submit that was running when a GPU page fault hit, and say whether the
+ * address lies in one of its buffers. Called from the fault IRQ: spinlock + RCU only, ratelimited.
+ */
+static void xp_fault_owner(struct msm_gpu *gpu, unsigned long iova)
+{
+	struct msm_ringbuffer *ring = gpu->rb[0];
+	struct msm_gem_submit *submit;
+	unsigned long flags;
+	char comm[TASK_COMM_LEN] = "?";
+	int hit = -1, nbos = 0;
+	u64 lo = 0, hi = 0;
+	u32 oflags = 0, sflags = 0;
+	char name[32] = "";
+	u32 seqno = 0;
+
+	if (!ring)
+		return;
+	spin_lock_irqsave(&ring->submit_lock, flags);
+	submit = list_first_entry_or_null(&ring->submits, struct msm_gem_submit, node);
+	if (submit) {
+		struct task_struct *t;
+		int i;
+
+		seqno = submit->seqno;
+		nbos = submit->nr_bos;
+		rcu_read_lock();
+		t = submit->pid ? pid_task(submit->pid, PIDTYPE_PID) : NULL;
+		if (t)
+			get_task_comm(comm, t);
+		rcu_read_unlock();
+		for (i = 0; i < submit->nr_bos; i++) {
+			u64 a = submit->bos[i].iova, sz = submit->bos[i].obj ? submit->bos[i].obj->size : 0;
+
+			if (iova >= a && iova < a + sz) {
+				hit = i; lo = a; hi = a + sz;
+				oflags = to_msm_bo(submit->bos[i].obj)->flags;
+				sflags = submit->bos[i].flags;
+				strscpy(name, to_msm_bo(submit->bos[i].obj)->name, sizeof(name));
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&ring->submit_lock, flags);
+	if (hit >= 0)
+		pr_warn_ratelimited("xpeng-gpu: fault 0x%lx: submit seqno %u (%s, %d bos): in bo %d [0x%llx..0x%llx) gem flags 0x%x submit flags 0x%x name '%s'\n",
+				    iova, seqno, comm, nbos, hit, lo, hi, oflags, sflags, name);
+	else
+		pr_warn_ratelimited("xpeng-gpu: fault 0x%lx: submit seqno %u (%s, %d bos): in none of its bos\n",
+				    iova, seqno, comm, nbos);
+}
+
 int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
 			 struct adreno_smmu_fault_info *info, const char *block,
 			 u32 scratch[4])
 {
+	xp_fault_owner(gpu, iova);
 	const char *type = "UNKNOWN";
 	bool do_devcoredump = info && !READ_ONCE(gpu->crashstate);
 
@@ -368,6 +423,9 @@ int adreno_get_param(struct msm_gpu *gpu, struct msm_file_private *ctx,
 		if (ctx->aspace == gpu->aspace)
 			return -EINVAL;
 		*value = ctx->aspace->va_size;
+		return 0;
+	case 0x80:	/* xpeng MSM_PARAM_XPENG_EVICTION: may unlisted buffers be evicted (msm_gem_shrinker.c)? */
+		*value = msm_gem_eviction_enabled();
 		return 0;
 	default:
 		DBG("%s: invalid param: %u", gpu->name, param);

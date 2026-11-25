@@ -2745,6 +2745,18 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 					return err;
 				}
 				ufs_qcom_phy_set_src_clk_h8_exit(phy);
+			} else if (ufs_qcom_is_link_off(hba)) {
+				/*
+				 * xpeng 6.6: 898e6cdef025 ("Disable lane clocks if link is
+				 * off during suspend callback") also parks the rx/tx symbol
+				 * clock muxes on XO when the clocks go off with the link OFF,
+				 * but only the hibern8 path selected the PHY clocks again.
+				 * After a link-off suspend (spm-level 5, lahaina) the lanes
+				 * then ran from XO and every DME_LINKSTARTUP timed out: dead
+				 * storage after resume. Select the PHY clocks again here; the
+				 * lane clocks are enabled later, after the PHY is initialized.
+				 */
+				ufs_qcom_phy_set_src_clk_h8_exit(phy);
 			}
 
 			if (!host->ref_clki->enabled) {

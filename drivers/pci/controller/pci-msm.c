@@ -7936,6 +7936,18 @@ static int32_t msm_pcie_irq_init(struct msm_pcie_dev_t *dev)
 				dev->irq[MSM_PCIE_INT_GLOBAL_INT].num);
 			return rc;
 		}
+		/*
+		 * xpeng (5.10 de73b11bcb2b): mask global_int at the GIC as soon
+		 * as it is disabled. The line is level (PARF_INT_ALL_STATUS) but
+		 * requested rising edge; with a lazy disable an event during DRV
+		 * suspend (L1ss timeout) became IRQS_PENDING and enable_irq() in
+		 * msm_pcie_drv_resume() replayed it with a GICD_ISPENDR write,
+		 * which Gunyah never returns from while the line is high (hard
+		 * freeze). Masked, the edge stays latched in the GIC and is
+		 * delivered on unmask.
+		 */
+		irq_set_status_flags(dev->irq[MSM_PCIE_INT_GLOBAL_INT].num,
+				     IRQ_DISABLE_UNLAZY);
 	}
 
 	/* register handler for PCIE_WAKE_N interrupt line */

@@ -57,6 +57,9 @@ struct snd_pcm_ops {
 	int (*close)(struct snd_pcm_substream *substream);
 	int (*ioctl)(struct snd_pcm_substream * substream,
 		     unsigned int cmd, void *arg);
+	/* QTI: 32-bit 'C'/'U' private ioctls (lahaina Elite audio) */
+	int (*compat_ioctl)(struct snd_pcm_substream *substream,
+		     unsigned int cmd, void __user *arg);
 	int (*hw_params)(struct snd_pcm_substream *substream,
 			 struct snd_pcm_hw_params *params);
 	int (*hw_free)(struct snd_pcm_substream *substream);
@@ -491,6 +494,7 @@ struct snd_pcm_substream {
 	/* misc flags */
 	unsigned int hw_opened: 1;
 	unsigned int managed_buffer_alloc:1;
+	unsigned int hw_no_buffer: 1; /* QTI: hostless, may not have a buffer */
 
 	ANDROID_KABI_RESERVE(1);
 };

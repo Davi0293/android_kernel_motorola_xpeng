@@ -82,6 +82,7 @@ struct altmode_dev {
 	struct delayed_work		send_pan_ack_work;
 	struct dentry			*debugfs_dir;
 	struct completion		response_received;
+	struct mutex			write_lock;
 	u8				ack_port_index;
 };
 
@@ -153,6 +154,13 @@ static int altmode_write(struct altmode_dev *amdev, void *data, size_t len)
 {
 	int rc;
 
+	/*
+	 * xpeng 6.6 (M12): one write in flight at a time. All writes share response_received:
+	 * PAN EN (client registration) and the DP client's first PAN ACK went out 30 ms apart at
+	 * boot, the second reinit_completion() ate the first write's response, and the PAN ACK
+	 * timed out (-110) although the ADSP had answered.
+	 */
+	mutex_lock(&amdev->write_lock);
 	reinit_completion(&amdev->response_received);
 	rc = pmic_glink_write(amdev->pgclient, data, len);
 	if (!rc) {
@@ -160,6 +168,7 @@ static int altmode_write(struct altmode_dev *amdev, void *data, size_t len)
 				msecs_to_jiffies(ALTMODE_WAIT_MS));
 		rc = rc ? 0 : -ETIMEDOUT;
 	}
+	mutex_unlock(&amdev->write_lock);
 
 	if (rc)
 		pr_err("Error in sending message: %d\n", rc);
@@ -709,6 +718,7 @@ static int altmode_probe(struct platform_device *pdev)
 	mutex_init(&amdev->client_lock);
 	idr_init(&amdev->client_idr);
 	init_completion(&amdev->response_received);
+	mutex_init(&amdev->write_lock);
 	INIT_DELAYED_WORK(&amdev->send_pan_en_work, altmode_send_pan_en);
 	INIT_DELAYED_WORK(&amdev->send_pan_ack_work, altmode_send_pan_ack);
 	INIT_LIST_HEAD(&amdev->d_node);

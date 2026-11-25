@@ -6,6 +6,8 @@
 #include "msm_mmu.h"
 #include "msm_gpu_trace.h"
 #include "a6xx_gpu.h"
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/adreno-smmu-priv.h>
 #include "a6xx_gmu.xml.h"
 
 #include <linux/bitfield.h>
@@ -99,10 +101,65 @@ static void get_stats_counter(struct msm_ringbuffer *ring, u32 counter,
 	OUT_RING(ring, upper_32_bits(iova));
 }
 
+/*
+ * xpeng: switch for the perf-counter SRAM clear on context switch (upstream behaviour by default). It was first
+ * suspected for the post-power-up preamble hang; the real cause was the GPU SMMU losing state across a long CX
+ * collapse (see xpeng_regpd hold-on-idle, port-notes/gpu8xx/CX-SMMU-STATE.md).
+ */
+/* xpeng (bring-up debug): raw views of the GPU SMMU (base 0x3da0000, CBs at +0x10000) and its TCU (0x3dc2000) */
+static void __iomem *xp_smmu, *xp_tcu;
+
+static void __maybe_unused xp_dump_smmu(void)
+{
+	int cb;
+
+	if (!xp_smmu || !xp_tcu)
+		return;
+	pr_emerg("xpeng-gpu: smmu: sGFSR %08x sGFSYNR0 %08x sTLBGSTATUS %08x TBU0 status %08x TBU1 status %08x\n",
+		 readl(xp_smmu + 0x48), readl(xp_smmu + 0x50), readl(xp_smmu + 0x74),
+		 readl(xp_tcu + 0x200), readl(xp_tcu + 0x208));
+	for (cb = 0; cb < 2; cb++) {
+		void __iomem *c = xp_smmu + 0x10000 + cb * 0x1000;
+
+		pr_emerg("xpeng-gpu: smmu cb%d: SCTLR %08x TCR %08x TTBR0 %08x%08x CONTEXTIDR %08x FSR %08x TLBSTATUS %08x\n",
+			 cb, readl(c + 0x0), readl(c + 0x30), readl(c + 0x24), readl(c + 0x20), readl(c + 0x34),
+			 readl(c + 0x58), readl(c + 0x7f4));
+	}
+}
+
+static unsigned int xp_tlb_flushes, xp_tlb_slow;
+module_param(xp_tlb_flushes, uint, 0400);
+module_param(xp_tlb_slow, uint, 0400);
+static unsigned int tlb_flush_on_init = 1;
+module_param(tlb_flush_on_init, uint, 0600);
+MODULE_PARM_DESC(tlb_flush_on_init, "invalidate the GPU SMMU TLB from the CPU: bit0 at resume before the GMU starts, bit1 in hw_init (A6xx)");
+
+static void xp_tlb_flush(struct msm_gpu *gpu, const char *where)
+{
+	ktime_t t0;
+	s64 dt;
+
+	if (!gpu->aspace)
+		return;
+	/* kgsl does the same after every CX power-up (kgsl_iommu_send_tlb_hint(false)): start from an empty TLB */
+	t0 = ktime_get();
+	msm_iommu_flush_all(gpu->aspace->mmu);
+	dt = ktime_us_delta(ktime_get(), t0);
+	xp_tlb_flushes++;
+	if (dt > 500) {
+		xp_tlb_slow++;
+		pr_warn("xpeng-gpu: tlb %s: GPU TLB flush took %lld us\n", where, dt);
+	}
+}
+
+static bool perfctr_sram_init = true;
+module_param(perfctr_sram_init, bool, 0600);
+MODULE_PARM_DESC(perfctr_sram_init, "clear the perf counter SRAM on context switch (A6xx)");
+
 static void a6xx_set_pagetable(struct a6xx_gpu *a6xx_gpu,
 		struct msm_ringbuffer *ring, struct msm_file_private *ctx)
 {
-	bool sysprof = refcount_read(&a6xx_gpu->base.base.sysprof_active) > 1;
+	bool sysprof = refcount_read(&a6xx_gpu->base.base.sysprof_active) > 1 || !perfctr_sram_init;
 	phys_addr_t ttbr;
 	u32 asid;
 	u64 memptr = rbmemptr(ring, ttbr0);
@@ -1221,6 +1278,14 @@ static int hw_init(struct msm_gpu *gpu)
 
 	gpu_write(gpu, REG_A6XX_RBBM_SECVID_TSB_CNTL, 0);
 
+	/*
+	 * xpeng: after a long GPU power collapse the first CP_SMMU_TABLE_UPDATE intermittently stalled the CP on
+	 * its SMMU write (CPU access to the SMMU then hung the SoC), or the CP read stale translations (opcode error
+	 * on an IB of zeros at the previous process's VA). Start every init from an empty, synced GPU TLB.
+	 */
+	if (tlb_flush_on_init & 2)
+		xp_tlb_flush(gpu, "B(hw_init)");
+
 	if (adreno_is_a619_holi(adreno_gpu))
 		a6xx_sptprac_enable(gmu);
 
@@ -1509,8 +1574,18 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	 */
 	a6xx_gpu->hung = true;
 
+	/*
+	 * xpeng: recover through the GMU force-off (kgsl always does the hard reset: a6xx_gmu_suspend). The graceful
+	 * slumber of a GPU whose CP is stuck (e.g. in CP_SMMU_TABLE_UPDATE) warm-reset the SoC (crash7/crash8).
+	 */
+	if (!adreno_has_gmu_wrapper(adreno_gpu)) {
+		pr_emerg("xpeng-gpu: recover: RBBM_STATUS %08x -> GMU force-off\n", gpu_read(gpu, REG_A6XX_RBBM_STATUS));
+		gmu->hung = true;
+	}
+
 	/* Halt SQE first */
 	gpu_write(gpu, REG_A6XX_CP_SQE_CNTL, 3);
+	pr_emerg("xpeng-gpu: recover: SQE halted\n");
 
 	pm_runtime_dont_use_autosuspend(&gpu->pdev->dev);
 
@@ -1543,6 +1618,7 @@ static void a6xx_recover(struct msm_gpu *gpu)
 
 	/* And the final one from recover worker */
 	pm_runtime_put_sync(&gpu->pdev->dev);
+	pr_emerg("xpeng-gpu: recover: gpu suspended\n");
 
 	if (!wait_for_completion_timeout(&gmu->pd_gate, msecs_to_jiffies(1000)))
 		DRM_DEV_ERROR(&gpu->pdev->dev, "cx gdsc didn't collapse\n");
@@ -1555,11 +1631,13 @@ static void a6xx_recover(struct msm_gpu *gpu)
 		pm_runtime_get(&gpu->pdev->dev);
 
 	pm_runtime_get_sync(&gpu->pdev->dev);
+	pr_emerg("xpeng-gpu: recover: gpu resumed\n");
 
 	gpu->active_submits = active_submits;
 	mutex_unlock(&gpu->active_lock);
 
 	msm_gpu_hw_init(gpu);
+	pr_emerg("xpeng-gpu: recover: hw init done\n");
 	a6xx_gpu->hung = false;
 }
 
@@ -1697,6 +1775,37 @@ static void a6xx_fault_detect_irq(struct msm_gpu *gpu)
 		gpu_read64(gpu, REG_A6XX_CP_IB2_BASE),
 		gpu_read(gpu, REG_A6XX_CP_IB2_REM_SIZE));
 
+	/* xpeng (bring-up): more state, then the GPU SMMU's view, for hangs in the kernel ring (context switch) */
+	if (!gpu_read64(gpu, REG_A6XX_CP_IB1_BASE)) {
+		struct adreno_smmu_priv *adreno_smmu = dev_get_drvdata(&gpu->pdev->dev);
+		struct adreno_smmu_fault_info info = {};
+
+		pr_emerg("xpeng-gpu: ring hang: RBBM_STATUS1 %08x STATUS2 %08x STATUS3 %08x CP_HW_FAULT %08x CP_INT %08x CP_PROTECT %08x CP_STATUS_1 %08x\n",
+			 gpu_read(gpu, REG_A6XX_RBBM_STATUS1), gpu_read(gpu, REG_A6XX_RBBM_STATUS2),
+			 gpu_read(gpu, REG_A6XX_RBBM_STATUS3), gpu_read(gpu, REG_A6XX_CP_HW_FAULT),
+			 gpu_read(gpu, 0x823), gpu_read(gpu, REG_A6XX_CP_PROTECT_STATUS),
+			 gpu_read(gpu, REG_A6XX_CP_STATUS_1));
+		if (!adreno_has_gmu_wrapper(adreno_gpu))
+			pr_emerg("xpeng-gpu: ring hang: GMU SPTPRAC_PWR_CLK_STATUS %08x CX_BUSY %08x gx %s\n",
+				 gmu_read(&a6xx_gpu->gmu, REG_A6XX_GMU_SPTPRAC_PWR_CLK_STATUS),
+				 gmu_read(&a6xx_gpu->gmu, REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_STATUS),
+				 a6xx_gmu_gx_is_on(&a6xx_gpu->gmu) ? "on" : "OFF");
+		{
+			struct msm_ringbuffer *r = gpu->rb[0];
+			u32 rp = gpu_read(gpu, REG_A6XX_CP_RB_RPTR), i;
+
+			for (i = rp >= 16 ? rp - 16 : 0; i < rp + 8; i += 8)
+				pr_emerg("xpeng-gpu: ring %04x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i,
+					 r->start[i], r->start[i + 1], r->start[i + 2], r->start[i + 3],
+					 r->start[i + 4], r->start[i + 5], r->start[i + 6], r->start[i + 7]);
+		}
+		/*
+		 * Do NOT touch the GPU SMMU from the CPU here: with the CP stuck in CP_SMMU_TABLE_UPDATE the SMMU's
+		 * register port is blocked and the read hangs the SoC (crash9, 2026-11-15).
+		 */
+		(void)adreno_smmu; (void)info;
+	}
+
 	/* Turn off the hangcheck timer to keep it from bothering us */
 	del_timer(&gpu->hangcheck_timer);
 
@@ -1752,10 +1861,14 @@ static void a6xx_llc_activate(struct a6xx_gpu *a6xx_gpu)
 	struct msm_gpu *gpu = &adreno_gpu->base;
 	u32 cntl1_regval = 0;
 
-	if (IS_ERR(a6xx_gpu->llc_mmio))
+	if (IS_ERR(a6xx_gpu->llc_mmio)) {
+		pr_info_once("xpeng-gpu: llc: no slices (llc_mmio error), system cache unused\n");
 		return;
+	}
 
-	if (!llcc_slice_activate(a6xx_gpu->llc_slice)) {
+	int xp_r1 = llcc_slice_activate(a6xx_gpu->llc_slice), xp_r2 = -1;	/* xpeng debug: reported below */
+
+	if (!xp_r1) {
 		u32 gpu_scid = llcc_get_slice_id(a6xx_gpu->llc_slice);
 
 		gpu_scid &= 0x1f;
@@ -1774,7 +1887,13 @@ static void a6xx_llc_activate(struct a6xx_gpu *a6xx_gpu)
 	 * For targets with a MMU500, activate the slice but don't program the
 	 * register.  The XBL will take care of that.
 	 */
-	if (!llcc_slice_activate(a6xx_gpu->htw_llc_slice)) {
+	xp_r2 = llcc_slice_activate(a6xx_gpu->htw_llc_slice);
+	/* xpeng debug: is the GPU's system-cache slice really active? (GPU-bound rendering 3.5-4x slower) */
+	pr_info_ratelimited("xpeng-gpu: llc: gpu slice scid %d activate %d, htw slice scid %d activate %d, mmu500 %d\n",
+			    IS_ERR_OR_NULL(a6xx_gpu->llc_slice) ? -1 : llcc_get_slice_id(a6xx_gpu->llc_slice), xp_r1,
+			    IS_ERR_OR_NULL(a6xx_gpu->htw_llc_slice) ? -1 : llcc_get_slice_id(a6xx_gpu->htw_llc_slice), xp_r2,
+			    a6xx_gpu->have_mmu500);
+	if (!xp_r2) {
 		if (!a6xx_gpu->have_mmu500) {
 			u32 gpuhtw_scid = llcc_get_slice_id(a6xx_gpu->htw_llc_slice);
 
@@ -1783,8 +1902,10 @@ static void a6xx_llc_activate(struct a6xx_gpu *a6xx_gpu)
 		}
 	}
 
-	if (!cntl1_regval)
+	if (!cntl1_regval) {
+		pr_info_ratelimited("xpeng-gpu: llc: nothing to program (no slice active)\n");
 		return;
+	}
 
 	/*
 	 * Program the slice IDs for the various GPU blocks and GPU MMU
@@ -1804,6 +1925,8 @@ static void a6xx_llc_activate(struct a6xx_gpu *a6xx_gpu)
 	}
 
 	gpu_rmw(gpu, REG_A6XX_GBIF_SCACHE_CNTL1, GENMASK(24, 0), cntl1_regval);
+	pr_info_ratelimited("xpeng-gpu: llc: GBIF_SCACHE_CNTL0 %08x CNTL1 %08x (wrote %08x)\n",
+			    gpu_read(gpu, REG_A6XX_GBIF_SCACHE_CNTL0), gpu_read(gpu, REG_A6XX_GBIF_SCACHE_CNTL1), cntl1_regval);
 }
 
 static void a6xx_llc_slices_destroy(struct a6xx_gpu *a6xx_gpu)
@@ -1841,6 +1964,8 @@ static void a6xx_llc_slices_init(struct platform_device *pdev,
 
 	a6xx_gpu->llc_slice = llcc_slice_getd(LLCC_GPU);
 	a6xx_gpu->htw_llc_slice = llcc_slice_getd(LLCC_GPUHTW);
+	pr_info("xpeng-gpu: llc init: mmu500 %d, llc_mmio %d, gpu slice %d, htw slice %d\n", a6xx_gpu->have_mmu500,
+		PTR_ERR_OR_ZERO(a6xx_gpu->llc_mmio), PTR_ERR_OR_ZERO(a6xx_gpu->llc_slice), PTR_ERR_OR_ZERO(a6xx_gpu->htw_llc_slice));
 
 	if (IS_ERR_OR_NULL(a6xx_gpu->llc_slice) && IS_ERR_OR_NULL(a6xx_gpu->htw_llc_slice))
 		a6xx_gpu->llc_mmio = ERR_PTR(-EINVAL);
@@ -1916,6 +2041,8 @@ static int a6xx_gmu_pm_resume(struct msm_gpu *gpu)
 	trace_msm_gpu_resume(0);
 
 	mutex_lock(&a6xx_gpu->gmu.lock);
+	if (tlb_flush_on_init & 1)
+		xp_tlb_flush(gpu, "A(pre-gmu)");
 	ret = a6xx_gmu_resume(a6xx_gpu);
 	mutex_unlock(&a6xx_gpu->gmu.lock);
 	if (ret)
@@ -2375,6 +2502,21 @@ struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	if (ret) {
 		a6xx_destroy(&(a6xx_gpu->base.base));
 		return ERR_PTR(ret);
+	}
+
+	/*
+	 * xpeng: let the CP program the GPU's SMMU context bank (CP_SMMU_TABLE_UPDATE on every context switch):
+	 * TrustZone's "CP aperture" for context bank 0, set once at probe as kgsl does (kgsl_set_smmu_aperture,
+	 * "the aperture needs to be set to use per-process pagetables"). Without it the switch intermittently
+	 * stalled after a GPU power-up and the recovery warm-reset the SoC (2026-11-15).
+	 */
+	if (!adreno_has_gmu_wrapper(adreno_gpu)) {
+		int r = qcom_scm_kgsl_set_smmu_aperture(0);
+		if (r)
+			r = qcom_scm_kgsl_set_smmu_aperture(0);	/* kgsl retries once too */
+		DRM_DEV_INFO(&pdev->dev, "SMMU CP aperture for context bank 0: %d\n", r);
+		xp_smmu = ioremap(0x3da0000, 0x20000);
+		xp_tcu = ioremap(0x3dc2000, 0x1000);
 	}
 
 	if (gpu->aspace)

@@ -39,6 +39,53 @@ struct persistent_ram_buffer {
 
 #define PERSISTENT_RAM_SIG (0x43474244) /* DBGC */
 
+/*
+ * Mirrored copies (xpeng bring-up). The DRAM on some boards decays heavily
+ * across a warm reset (moto xpeng: ~11% of 1-bits drop to 0, ~0.3% of 0-bits
+ * rise), which is more than RS ECC alone can fix. With copies > 1 each zone
+ * is split into that many equal slots, every write is mirrored to all of
+ * them, and on attach every bit is voted: it is 1 when it is set in at least
+ * two copies. copies must be 1 (upstream behaviour) or >= 3.
+ */
+int persistent_ram_copies = 1;
+
+static inline size_t prz_copy_size(struct persistent_ram_zone *prz)
+{
+	return ALIGN_DOWN(prz->size / persistent_ram_copies, 8);
+}
+
+static void notrace persistent_ram_mirror(struct persistent_ram_zone *prz,
+					  const void *p, size_t len)
+{
+	size_t off = (const u8 *)p - (const u8 *)prz->vaddr;
+	size_t stride = prz_copy_size(prz);
+	int i;
+
+	for (i = 1; i < persistent_ram_copies; i++)
+		memcpy_toio(prz->vaddr + i * stride + off, p, len);
+}
+
+static void persistent_ram_vote(struct persistent_ram_zone *prz)
+{
+	size_t stride = prz_copy_size(prz);
+	size_t off, i, j, n = persistent_ram_copies;
+	u64 w[16], v;
+
+	if (n < 3 || n > ARRAY_SIZE(w))
+		return;
+
+	for (off = 0; off < stride; off += sizeof(u64)) {
+		for (i = 0; i < n; i++)
+			w[i] = __raw_readq(prz->vaddr + i * stride + off);
+		v = 0;
+		for (i = 0; i < n; i++)
+			for (j = i + 1; j < n; j++)
+				v |= w[i] & w[j];
+		for (i = 0; i < n; i++)
+			__raw_writeq(v, prz->vaddr + i * stride + off);
+	}
+}
+
 static inline size_t buffer_size(struct persistent_ram_zone *prz)
 {
 	return atomic_read(&prz->buffer->size);
@@ -64,6 +111,7 @@ static size_t buffer_start_add(struct persistent_ram_zone *prz, size_t a)
 	while (unlikely(new >= prz->buffer_size))
 		new -= prz->buffer_size;
 	atomic_set(&prz->buffer->start, new);
+	persistent_ram_mirror(prz, &prz->buffer->start, sizeof(prz->buffer->start));
 
 	if (!(prz->flags & PRZ_FLAG_NO_LOCK))
 		raw_spin_unlock_irqrestore(&prz->buffer_lock, flags);
@@ -89,6 +137,7 @@ static void buffer_size_add(struct persistent_ram_zone *prz, size_t a)
 	if (new > prz->buffer_size)
 		new = prz->buffer_size;
 	atomic_set(&prz->buffer->size, new);
+	persistent_ram_mirror(prz, &prz->buffer->size, sizeof(prz->buffer->size));
 
 exit:
 	if (!(prz->flags & PRZ_FLAG_NO_LOCK))
@@ -140,6 +189,7 @@ static void notrace persistent_ram_update_ecc(struct persistent_ram_zone *prz,
 		if (block + ecc_block_size > buffer_end)
 			size = buffer_end - block;
 		persistent_ram_encode_rs8(prz, block, size, par);
+		persistent_ram_mirror(prz, par, ecc_size);
 		block += ecc_block_size;
 		par += ecc_size;
 	} while (block < buffer->data + start + count);
@@ -154,6 +204,7 @@ static void persistent_ram_update_header_ecc(struct persistent_ram_zone *prz)
 
 	persistent_ram_encode_rs8(prz, (uint8_t *)buffer, sizeof(*buffer),
 				  prz->par_header);
+	persistent_ram_mirror(prz, prz->par_header, prz->ecc_info.ecc_size);
 }
 
 static void persistent_ram_ecc_old(struct persistent_ram_zone *prz)
@@ -276,6 +327,7 @@ static void notrace persistent_ram_update(struct persistent_ram_zone *prz,
 {
 	struct persistent_ram_buffer *buffer = prz->buffer;
 	memcpy_toio(buffer->data + start, s, count);
+	persistent_ram_mirror(prz, buffer->data + start, count);
 	persistent_ram_update_ecc(prz, start, count);
 }
 
@@ -285,6 +337,7 @@ static int notrace persistent_ram_update_user(struct persistent_ram_zone *prz,
 	struct persistent_ram_buffer *buffer = prz->buffer;
 	int ret = unlikely(copy_from_user(buffer->data + start, s, count)) ?
 		-EFAULT : 0;
+	persistent_ram_mirror(prz, buffer->data + start, count);
 	persistent_ram_update_ecc(prz, start, count);
 	return ret;
 }
@@ -404,6 +457,7 @@ void persistent_ram_zap(struct persistent_ram_zone *prz)
 {
 	atomic_set(&prz->buffer->start, 0);
 	atomic_set(&prz->buffer->size, 0);
+	persistent_ram_mirror(prz, prz->buffer, sizeof(*prz->buffer));
 	persistent_ram_update_header_ecc(prz);
 }
 
@@ -520,7 +574,7 @@ static int persistent_ram_buffer_map(phys_addr_t start, phys_addr_t size,
 	}
 
 	prz->buffer = prz->vaddr;
-	prz->buffer_size = size - sizeof(struct persistent_ram_buffer);
+	prz->buffer_size = prz_copy_size(prz) - sizeof(struct persistent_ram_buffer);
 
 	return 0;
 }
@@ -530,6 +584,8 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
 {
 	int ret;
 	bool zap = !!(prz->flags & PRZ_FLAG_ZAP_OLD);
+
+	persistent_ram_vote(prz);
 
 	ret = persistent_ram_init_ecc(prz, ecc_info);
 	if (ret) {
@@ -559,6 +615,7 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
 		pr_debug("no valid data in buffer (sig = 0x%08x)\n",
 			 prz->buffer->sig);
 		prz->buffer->sig = sig;
+		persistent_ram_mirror(prz, &prz->buffer->sig, sizeof(prz->buffer->sig));
 		zap = true;
 	}
 

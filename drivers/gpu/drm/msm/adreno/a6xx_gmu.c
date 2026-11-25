@@ -16,6 +16,10 @@
 #include "msm_gpu_trace.h"
 #include "msm_mmu.h"
 
+static bool xp_kgsl_off_order;
+module_param(xp_kgsl_off_order, bool, 0600);
+MODULE_PARM_DESC(xp_kgsl_off_order, "GPU power-off as kgsl: GMU CM3 reset before the RSC sleep, GBIF halt after (A6xx)");
+
 static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
@@ -881,7 +885,9 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct msm_gpu *gpu = &adreno_gpu->base;
+	bool gx_on;
 
+	pr_emerg("xpeng-gpu: force_off: start, gx %s\n", a6xx_gmu_gx_is_on(gmu) ? "on" : "OFF");
 	/*
 	 * Turn off keep alive that might have been enabled by the hang
 	 * interrupt
@@ -896,9 +902,11 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 
 	/* Force off SPTP in case the GMU is managing it */
 	a6xx_sptprac_disable(gmu);
+	pr_emerg("xpeng-gpu: force_off: sptprac off\n");
 
 	/* Make sure there are no outstanding RPMh votes */
 	a6xx_gmu_rpmh_off(gmu);
+	pr_emerg("xpeng-gpu: force_off: rpmh off\n");
 
 	/* Clear the WRITEDROPPED fields and put fence into allow mode */
 	gmu_write(gmu, REG_A6XX_GMU_AHB_FENCE_STATUS_CLR, 0x7);
@@ -910,12 +918,22 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 	/* Halt the gmu cm3 core */
 	gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
 
-	a6xx_bus_clear_pending_transactions(adreno_gpu, true);
+	/*
+	 * xpeng: the GBIF GX halt and the core reset are GX registers. Touch them only while GX is powered, as
+	 * kgsl does (a6xx_gmu_suspend): with GX down the access hangs the bus and the SoC warm-resets
+	 * (2026-11-15, recovery from a hang right after GPU power-up).
+	 */
+	gx_on = a6xx_gmu_gx_is_on(gmu);
+	pr_emerg("xpeng-gpu: force_off: cm3 halted, gx %s\n", gx_on ? "on" : "OFF");
+	a6xx_bus_clear_pending_transactions(adreno_gpu, gx_on);
+	pr_emerg("xpeng-gpu: force_off: bus clear done\n");
 
 	/* Reset GPU core blocks */
-	a6xx_gpu_sw_reset(gpu, true);
+	if (gx_on)
+		a6xx_gpu_sw_reset(gpu, true);
 
 	a6xx_rpmh_stop(gmu);
+	pr_emerg("xpeng-gpu: force_off: done\n");
 }
 
 static void a6xx_gmu_set_initial_freq(struct msm_gpu *gpu, struct a6xx_gmu *gmu)
@@ -1100,8 +1118,25 @@ static void a6xx_gmu_shutdown(struct a6xx_gmu *gmu)
 	/* Stop the interrupts and mask the hardware */
 	a6xx_gmu_irq_disable(gmu);
 
+	/*
+	 * xpeng: kgsl order (a6xx_rscc_sleep_sequence): the GMU CM3 is held in reset before the RSC sleep, so
+	 * the firmware is not running (and not using the bus) while the GPU subsystem goes down.
+	 */
+	if (xp_kgsl_off_order) {
+		gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
+		wmb();
+	}
+
 	/* Tell RPMh to power off the GPU */
 	a6xx_rpmh_stop(gmu);
+
+	/*
+	 * xpeng: kgsl a6xx_gmu_power_off: "Now that we are done with GMU and GPU, Clear the GBIF" - halt the
+	 * CX side of the GBIF right before the clocks and the CX GDSC go off (and release the halt), so no
+	 * transaction is in flight when CX collapses.
+	 */
+	if (xp_kgsl_off_order)
+		a6xx_bus_clear_pending_transactions(adreno_gpu, false);
 
 	return;
 

@@ -1300,6 +1300,15 @@ static int vote_clock_off(struct uart_port *uport)
 	return 0;
 };
 
+/*
+ * xpeng: the 5.4-era vendor BT HAL (LineageOS lahaina vendor) still issues the
+ * old QTI numbers for the UART clock votes (IBS sleep/wake); accept them as
+ * aliases of MSM_GENI_SERIAL_TIOCPM* (5.10: K5 a1aa7a46f912).
+ */
+#define MSM_GENI_SERIAL_TIOCPMGET_54	0x544D
+#define MSM_GENI_SERIAL_TIOCPMPUT_54	0x544E
+#define MSM_GENI_SERIAL_TIOCPMACT_54	0x544F
+
 static int msm_geni_serial_ioctl(struct uart_port *uport, unsigned int cmd,
 						unsigned long arg)
 {
@@ -1313,14 +1322,17 @@ static int msm_geni_serial_ioctl(struct uart_port *uport, unsigned int cmd,
 		return ret;
 
 	switch (cmd) {
+	case MSM_GENI_SERIAL_TIOCPMGET_54:
 	case MSM_GENI_SERIAL_TIOCPMGET: {
 		ret = vote_clock_on(uport);
 		break;
 	}
+	case MSM_GENI_SERIAL_TIOCPMPUT_54:
 	case MSM_GENI_SERIAL_TIOCPMPUT: {
 		ret = vote_clock_off(uport);
 		break;
 	}
+	case MSM_GENI_SERIAL_TIOCPMACT_54:
 	case MSM_GENI_SERIAL_TIOCPMACT: {
 		ret = !pm_runtime_status_suspended(uport->dev);
 		break;

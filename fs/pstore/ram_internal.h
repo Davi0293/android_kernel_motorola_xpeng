@@ -19,6 +19,13 @@
  */
 #define PRZ_FLAG_ZAP_OLD	BIT(1)
 
+/*
+ * xpeng: number of mirrored copies of every zone (1 = upstream layout,
+ * 3..16 = split each zone in that many slots and bit-vote on attach).
+ * Set from the DT "copies" property of the ramoops node (ram.c).
+ */
+extern int persistent_ram_copies;
+
 /**
  * struct persistent_ram_zone - Details of a persistent RAM zone (PRZ)
  *                              used as a pstore backend

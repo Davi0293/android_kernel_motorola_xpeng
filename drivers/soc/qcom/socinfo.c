@@ -35,6 +35,17 @@
 #define qcom_board_id(id) QCOM_ID_ ## id, __stringify(id)
 #define qcom_board_id_named(id, name) QCOM_ID_ ## id, (name)
 
+/*
+ * xpeng: lahaina (SM8350) ids that dt-bindings/arm/qcom,ids.h lacks (5.10
+ * socinfo.c had them; 439 is QCOM_ID_SM8350). Names as on 5.10.
+ */
+#ifndef QCOM_ID_LAHAINA
+#define QCOM_ID_LAHAINA			415
+#endif
+#ifndef QCOM_ID_LAHAINA_ATP
+#define QCOM_ID_LAHAINA_ATP		456
+#endif
+
 static uint32_t socinfo_format;
 static const char *sku;
 struct socinfo *socinfo;
@@ -573,7 +584,9 @@ static const struct soc_id soc_id[] = {
 	{ qcom_board_id(SM6350) },
 	{ qcom_board_id(QCM2150) },
 	{ qcom_board_id(SDA429W) },
+	{ qcom_board_id(LAHAINA) },
 	{ qcom_board_id(SM8350) },
+	{ qcom_board_id_named(LAHAINA_ATP, "LAHAINA-ATP") },
 	{ qcom_board_id(QCM2290) },
 	{ qcom_board_id(SM7125) },
 	{ qcom_board_id(SM6115) },

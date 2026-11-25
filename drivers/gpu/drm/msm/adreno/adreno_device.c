@@ -745,7 +745,12 @@ static int adreno_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon"))
+	/*
+	 * xpeng: the display is the vendor SDE driver with its own DRM device,
+	 * so there is no upstream MDSS master either: GPU-only DRM device.
+	 */
+	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon") ||
+	    of_property_read_bool(pdev->dev.of_node, "xpeng,gpu-headless"))
 		adreno_device_register_headless();
 
 	return 0;

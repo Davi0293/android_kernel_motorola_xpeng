@@ -205,6 +205,7 @@
 #define QCOM_ID_IPQ8071A		396
 #define QCOM_ID_IPQ6018			402
 #define QCOM_ID_IPQ6028			403
+#define QCOM_ID_LAHAINA			415	/* xpeng: SM8350 downstream name */
 #define QCOM_ID_SDM429W			416
 #define QCOM_ID_SM4250			417
 #define QCOM_ID_IPQ6000			421
@@ -223,6 +224,7 @@
 #define QCOM_ID_SC8280XP		449
 #define QCOM_ID_IPQ6005			453
 #define QCOM_ID_QRB5165			455
+#define QCOM_ID_LAHAINA_ATP		456	/* xpeng: SM8350 downstream name */
 #define QCOM_ID_SM8450			457
 #define QCOM_ID_SM7225			459
 #define QCOM_ID_SA8295P			460

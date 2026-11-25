@@ -107,6 +107,20 @@ enum {
 	AOSS_SHUTDOWN_MSG,
 };
 
+/*
+ * xpeng: lahaina names from the 5.10 driver (drv_names_lahaina). 5.10 had a
+ * single list for every log mode, so the AOSS row repeats the CXPC row.
+ */
+#define LAHAINA_DRV_NAMES \
+	{"TZ", "HYP", "HLOS", "L3", "SECPROC", "AUDIO", "SENSOR", "AOP", \
+	"DEBUG", "GPU", "DISPLAY", "COMPUTE", "MDM SW", "MDM HW", "WLAN RF", \
+	"WLAN BB", "DDR AUX", "ARC CPRF", ""}
+
+static const char * const drv_names_lahaina[][MAX_DRV_NAMES] = {
+	[CXPC_DRV_NAME] = LAHAINA_DRV_NAMES,
+	[AOSS_DRV_NAME] = LAHAINA_DRV_NAMES,
+};
+
 static const char * const drv_names_kalama[][MAX_DRV_NAMES] = {
 	[CXPC_DRV_NAME] = {"TZ", "HYP", "HLOS", "L3", "SECPROC", "AUDIO", "AOP", "DEBUG",
 			"GPU", "DISPLAY", "COMPUTE_DSP", "TME_SW", "TME_HW", "MDM SW",
@@ -563,6 +577,8 @@ static void vx_create_debug_nodes(struct dentry *root, struct vx_platform_data *
 }
 
 static const struct of_device_id drv_match_table[] = {
+	{ .compatible = "qcom,sys-pm-lahaina",
+	  .data = drv_names_lahaina },
 	{ .compatible = "qcom,sys-pm-kalama",
 	  .data = drv_names_kalama },
 	{ .compatible = "qcom,sys-pm-pineapple",

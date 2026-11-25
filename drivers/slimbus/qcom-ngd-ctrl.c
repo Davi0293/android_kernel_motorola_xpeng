@@ -2021,7 +2021,6 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
 		atomic_read(&ctrl->ctrl.dev->power.usage_count));
 
 	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
-	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
 	ctrl->mwq = create_singlethread_workqueue("ngd_master");
 	if (!ctrl->mwq) {
 		dev_err(&pdev->dev, "Failed to start master worker\n");
@@ -2072,8 +2071,14 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 		return ret;
 
 	ctrl->irq = ret;
+	/*
+	 * xpeng: NO_AUTOEN as the 5.10 QTI driver; enabled once the ngd child exists. The
+	 * handler dereferences ctrl->ngd->base and ctrl->ctrl.dev (both NULL until
+	 * of_qcom_slim_ngd_register()), so a level IRQ left asserted by the previous kernel /
+	 * the ADSP would oops here.
+	 */
 	ret = devm_request_irq(dev, ctrl->irq, qcom_slim_ngd_interrupt,
-			       IRQF_TRIGGER_HIGH, "slim-ngd", ctrl);
+			       IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "slim-ngd", ctrl);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "request IRQ failed\n");
 	ctrl->irq_disabled = false;
@@ -2143,6 +2148,27 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	}
 
 	ctrl->dev = dev;
+	mutex_init(&ctrl->tx_lock);
+	mutex_init(&ctrl->suspend_resume_lock);
+	mutex_init(&ctrl->ssr_lock);
+	mutex_init(&ctrl->qmi_handle_lock);
+	spin_lock_init(&ctrl->tx_buf_lock);
+	init_completion(&ctrl->reconf);
+	init_completion(&ctrl->ctrl_up);
+	init_completion(&ctrl->qmi.qmi_comp);
+	init_completion(&ctrl->qmi_up);
+	init_completion(&ctrl->xfer_done);
+	init_completion(&ctrl->sync_done);
+
+	/*
+	 * xpeng: ngd_up_work is initialized here, before the SSR notifier and the PDR lookup,
+	 * not in the ngd child probe. With the ADSP already up, PDR reports UP (async, from
+	 * the PDR workqueue) before the child probe has run, and schedule_work() hit an
+	 * uninitialized work: WARN in __queue_work, the up worker never ran (same fix as
+	 * K5 b49302fcb040). The worker waits for qmi_up, completed by the child's QMI setup.
+	 */
+	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
+
 	ctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
 	ctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);
 	if (IS_ERR(ctrl->notifier)) {
@@ -2164,18 +2190,6 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	ctrl->ctrl.wakeup = NULL;
 	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
 
-	mutex_init(&ctrl->tx_lock);
-	mutex_init(&ctrl->suspend_resume_lock);
-	mutex_init(&ctrl->ssr_lock);
-	mutex_init(&ctrl->qmi_handle_lock);
-	spin_lock_init(&ctrl->tx_buf_lock);
-	init_completion(&ctrl->reconf);
-	init_completion(&ctrl->ctrl_up);
-	init_completion(&ctrl->qmi.qmi_comp);
-	init_completion(&ctrl->qmi_up);
-	init_completion(&ctrl->xfer_done);
-	init_completion(&ctrl->sync_done);
-
 	ctrl->pdr = pdr_handle_alloc(slim_pd_status, ctrl);
 	if (IS_ERR(ctrl->pdr)) {
 		ret = dev_err_probe(dev, PTR_ERR(ctrl->pdr),
@@ -2196,7 +2210,9 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
 	}
 
 	SLIM_INFO(ctrl, "NGD SB controller is up!\n");
-	return of_qcom_slim_ngd_register(dev, ctrl);
+	enable_irq(ctrl->irq);
+	/* xpeng: was a second of_qcom_slim_ngd_register() (LTS merge leftover) */
+	return 0;
 
 err_pdr_lookup:
 	pdr_handle_release(ctrl->pdr);

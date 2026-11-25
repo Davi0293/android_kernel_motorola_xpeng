@@ -1426,6 +1426,62 @@ config SM_DEBUGCC_PARROT
 	  Say Y if you want to support the debug clocks such as clock measurement
 	  functionality.
 
+config MSM_GCC_LAHAINA
+	tristate "LAHAINA Global Clock Controller"
+	depends on COMMON_CLK_QCOM
+	help
+	  Support for the global clock controller on Qualcomm Technologies, Inc
+	  LAHAINA devices.
+	  Say Y if you want to use peripheral devices such as UART, SPI, I2C,
+	  USB, UFS, SD/eMMC, PCIe, etc.
+
+config MSM_VIDEOCC_LAHAINA
+	tristate "LAHAINA Video Clock Controller"
+	depends on COMMON_CLK_QCOM
+	select MSM_GCC_LAHAINA
+	help
+	  Support for the video clock controller on Qualcomm Technologies, Inc.
+	  LAHAINA devices.
+	  Say Y if you want to support video devices and functionality such as
+	  video encode/decode.
+
+config MSM_DISPCC_LAHAINA
+	tristate "LAHAINA Display Clock Controller"
+	depends on COMMON_CLK_QCOM
+	select MSM_GCC_LAHAINA
+	help
+	  Support for the display clock controller on Qualcomm Technologies, Inc
+	  Lahaina devices.
+	  Say Y if you want to support display devices and functionality such as
+	  splash screen.
+
+config MSM_GPUCC_LAHAINA
+	tristate "Lahaina Graphics Clock Controller"
+	depends on COMMON_CLK_QCOM
+	help
+	  Support for the graphics clock controller on Qualcomm Technologies, Inc
+	  LAHAINA devices.
+	  Say Y if you want to support graphics controller devices and
+	  functionality such as 3D graphics.
+
+config MSM_CAMCC_LAHAINA
+	tristate "Lahaina Camera Clock Controller"
+	depends on COMMON_CLK_QCOM
+	help
+	  Support for the camera clock controller on Qualcomm Technologies, Inc.
+	  LAHAINA devices.
+	  Say Y if you want to support camera devices and functionality such as
+	  capturing pictures.
+
+config MSM_DEBUGCC_LAHAINA
+	tristate "LAHAINA Debug Clock Controller"
+	depends on COMMON_CLK_QCOM
+	help
+	  Support for the debug clock controller on Qualcomm Technologies, Inc
+	  Lahaina devices.
+	  Say Y if you want to support the debug clocks such as
+	  clock measurement functionality.
+
 config SM_GCC_TUNA
 	tristate "Tuna Global Clock Controller"
 	depends on COMMON_CLK_QCOM

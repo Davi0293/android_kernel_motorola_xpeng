@@ -18,6 +18,8 @@
 #include <linux/workqueue.h>
 #include <linux/export.h>
 #include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
+#include <linux/of_device.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -70,6 +72,27 @@ static inline void snd_soc_dpcm_stream_unlock_irq(struct snd_soc_pcm_runtime *rt
 	snd_pcm_stream_unlock_irqrestore(snd_soc_dpcm_get_substream(rtd, stream), flags)
 
 #define DPCM_MAX_BE_USERS	8
+
+/* QTI: hostless (no host IO) PCMs, e.g. voice call / FM / loopback FEs */
+static const struct snd_pcm_hardware no_host_hardware = {
+	.info			= SNDRV_PCM_INFO_MMAP |
+				  SNDRV_PCM_INFO_MMAP_VALID |
+				  SNDRV_PCM_INFO_INTERLEAVED |
+				  SNDRV_PCM_INFO_PAUSE |
+				  SNDRV_PCM_INFO_RESUME,
+	.formats		= SNDRV_PCM_FMTBIT_S16_LE |
+				  SNDRV_PCM_FMTBIT_S32_LE,
+	.period_bytes_min	= PAGE_SIZE >> 2,
+	.period_bytes_max	= PAGE_SIZE >> 1,
+	.periods_min		= 2,
+	.periods_max		= 4,
+	/*
+	 * Increase the max buffer bytes as PAGE_SIZE bytes is
+	 * not enough to encompass all the scenarios sent by
+	 * userspace.
+	 */
+	.buffer_bytes_max	= PAGE_SIZE * 4,
+};
 
 static inline const char *soc_cpu_dai_name(struct snd_soc_pcm_runtime *rtd)
 {
@@ -813,6 +836,9 @@ static int __soc_pcm_open(struct snd_soc_pcm_runtime *rtd,
 	if (ret < 0)
 		goto err;
 
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST)
+		snd_soc_set_runtime_hwparams(substream, &no_host_hardware);
+
 	ret = soc_pcm_components_open(substream);
 	if (ret < 0)
 		goto err;
@@ -993,7 +1019,13 @@ static int soc_pcm_hw_clean(struct snd_soc_pcm_runtime *rtd,
 static int __soc_pcm_hw_free(struct snd_soc_pcm_runtime *rtd,
 			     struct snd_pcm_substream *substream)
 {
-	return soc_pcm_hw_clean(rtd, substream, 0);
+	int ret = soc_pcm_hw_clean(rtd, substream, 0);
+
+	/* QTI: free the hostless IO page */
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST)
+		snd_pcm_lib_free_pages(substream);
+
+	return ret;
 }
 
 /* hw_free PCM ops for non-DPCM streams */
@@ -1027,6 +1059,15 @@ static int __soc_pcm_hw_params(struct snd_soc_pcm_runtime *rtd,
 	ret = soc_pcm_params_symmetry(substream, params);
 	if (ret)
 		goto out;
+
+	/* QTI: hostless links run the BE fixup on the FE params */
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST &&
+	    rtd->dai_link->be_hw_params_fixup) {
+		ret = rtd->dai_link->be_hw_params_fixup(rtd, params);
+		if (ret < 0)
+			dev_err(rtd->card->dev, "ASoC: fixup failed for %s\n",
+				rtd->dai_link->name);
+	}
 
 	ret = snd_soc_link_hw_params(substream, params);
 	if (ret < 0)
@@ -1108,6 +1149,22 @@ hw_params:
 	}
 
 	ret = snd_soc_pcm_component_hw_params(substream, params);
+	if (ret < 0)
+		goto out;
+
+	/* QTI: malloc a page for hostless IO */
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST) {
+		substream->dma_buffer.dev.type = SNDRV_DMA_TYPE_DEV;
+		substream->dma_buffer.dev.dev = rtd->dev;
+		substream->dma_buffer.dev.dev->coherent_dma_mask =
+					DMA_BIT_MASK(sizeof(dma_addr_t) * 8);
+		substream->dma_buffer.private_data = NULL;
+
+		of_dma_configure(substream->dma_buffer.dev.dev, NULL, true);
+		ret = snd_pcm_lib_malloc_pages(substream, PAGE_SIZE);
+		if (ret > 0)	/* 1 = buffer changed, not an error */
+			ret = 0;
+	}
 out:
 	if (ret < 0)
 		soc_pcm_hw_clean(rtd, substream, 1);
@@ -1515,7 +1572,7 @@ static int dpcm_add_paths(struct snd_soc_pcm_runtime *fe, int stream,
 	int i, new = 0, err;
 
 	/* don't connect if FE is not running */
-	if (!fe_substream->runtime && !fe->fe_compr)
+	if (!fe_substream || (!fe_substream->runtime && !fe->fe_compr))
 		return new;
 
 	/* Create any new FE <--> BE connections */
@@ -2700,6 +2757,15 @@ static int soc_dpcm_fe_runtime_update(struct snd_soc_pcm_runtime *fe, int new)
 		    !snd_soc_dai_stream_active(asoc_rtd_to_codec(fe, 0), stream))
 			continue;
 
+		/*
+		 * xpeng/QTI: FE links share CPU DAIs (VoIP, VoiceMMode1, ...),
+		 * so the DAI can be active in a direction this FE never created
+		 * a substream for (BT SCO mic start -> NULL deref in
+		 * dpcm_add_paths). Nothing of this FE runs there: skip it.
+		 */
+		if (!snd_soc_dpcm_get_substream(fe, stream))
+			continue;
+
 		paths = dpcm_path_get(fe, stream, &list);
 		if (paths < 0)
 			return paths;
@@ -3000,6 +3066,14 @@ int soc_new_pcm(struct snd_soc_pcm_runtime *rtd, int num)
 		goto out;
 	}
 
+	/* QTI: setup any hostless PCMs - i.e. no host IO is performed */
+	if (rtd->dai_link->no_host_mode) {
+		if (pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream)
+			pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream->hw_no_buffer = 1;
+		if (pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream)
+			pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream->hw_no_buffer = 1;
+	}
+
 	/* ASoC PCM operations */
 	if (rtd->dai_link->dynamic) {
 		rtd->ops.open		= dpcm_fe_dai_open;
@@ -3024,6 +3098,8 @@ int soc_new_pcm(struct snd_soc_pcm_runtime *rtd, int num)
 
 		if (drv->ioctl)
 			rtd->ops.ioctl		= snd_soc_pcm_component_ioctl;
+		if (drv->compat_ioctl)
+			rtd->ops.compat_ioctl	= snd_soc_pcm_component_compat_ioctl;
 		if (drv->sync_stop)
 			rtd->ops.sync_stop	= snd_soc_pcm_component_sync_stop;
 		if (drv->copy)

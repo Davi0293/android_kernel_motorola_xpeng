@@ -352,6 +352,7 @@ static void sysmon_smem_init_adsp(void)
 		pr_err("%s:Failed to get fetch dsppm stats from SMEM for ADSP: %ld, size: %lu\n",
 				__func__, PTR_ERR(g_sysmon_stats.dsppm_stats_adsp), size);
 		g_sysmon_stats.smem_init_adsp = false;
+		g_sysmon_stats.dsppm_stats_adsp = NULL;	/* xpeng: no ERR_PTR for the show() checks */
 	}
 
 	g_sysmon_stats.sleep_stats_adsp = qcom_smem_get(ADSP,
@@ -363,6 +364,7 @@ static void sysmon_smem_init_adsp(void)
 		pr_err("%s:Failed to get fetch sleep data from SMEM for ADSP: %ld, size: %lu\n",
 				__func__, PTR_ERR(g_sysmon_stats.sleep_stats_adsp), size);
 		g_sysmon_stats.smem_init_adsp = false;
+		g_sysmon_stats.sleep_stats_adsp = NULL;	/* xpeng: no ERR_PTR for the show() checks */
 	}
 
 	g_sysmon_stats.sleep_lpi_adsp = qcom_smem_get(ADSP,
@@ -373,6 +375,7 @@ static void sysmon_smem_init_adsp(void)
 		pr_err("%s:Failed to get fetch LPI sleep data from SMEM for ADSP: %ld, size: %lu\n",
 				__func__, PTR_ERR(g_sysmon_stats.sleep_lpi_adsp), size);
 		g_sysmon_stats.smem_init_adsp = false;
+		g_sysmon_stats.sleep_lpi_adsp = NULL;	/* xpeng: no ERR_PTR for the show() checks */
 	}
 
 	smem_pointer_adsp = qcom_smem_get(ADSP,
@@ -383,6 +386,10 @@ static void sysmon_smem_init_adsp(void)
 		pr_err("%s:Failed to get fetch sysmon data from SMEM for ADSP: %ld, size: %lu\n",
 				__func__, PTR_ERR(smem_pointer_adsp), size);
 		g_sysmon_stats.smem_init_adsp = false;
+		/* xpeng: the error pointer used to reach update_sysmon_smem_pointers()
+		 * and oops on the first read of this debugfs node (lahaina's DSPs
+		 * publish no sysmon SMEM item) */
+		return;
 	}
 
 	update_sysmon_smem_pointers(smem_pointer_adsp, ADSP, size);
@@ -429,6 +436,7 @@ static void sysmon_smem_init_cdsp(void)
 		pr_err("%s:Failed to get fetch dsppm stats from SMEM for CDSP: %ld, size: %lu\n",
 				__func__, PTR_ERR(g_sysmon_stats.dsppm_stats_cdsp), size);
 		g_sysmon_stats.smem_init_cdsp = false;
+		g_sysmon_stats.dsppm_stats_cdsp = NULL;	/* xpeng: no ERR_PTR for the show() checks */
 	}
 
 	g_sysmon_stats.sleep_stats_cdsp = qcom_smem_get(CDSP,
@@ -440,6 +448,7 @@ static void sysmon_smem_init_cdsp(void)
 		pr_err("%s:Failed to get fetch sleep data from SMEM for CDSP: %ld, size: %lu\n",
 				__func__, PTR_ERR(g_sysmon_stats.sleep_stats_cdsp), size);
 		g_sysmon_stats.smem_init_cdsp = false;
+		g_sysmon_stats.sleep_stats_cdsp = NULL;	/* xpeng: no ERR_PTR for the show() checks */
 	}
 
 	smem_pointer_cdsp = qcom_smem_get(CDSP,
@@ -449,6 +458,10 @@ static void sysmon_smem_init_cdsp(void)
 		pr_err("%s:Failed to get fetch data from SMEM for CDSP: %ld, size: %lu\n",
 				__func__, PTR_ERR(smem_pointer_cdsp), size);
 		g_sysmon_stats.smem_init_cdsp = false;
+		/* xpeng: the error pointer used to reach update_sysmon_smem_pointers()
+		 * and oops on the first read of this debugfs node (lahaina's DSPs
+		 * publish no sysmon SMEM item) */
+		return;
 	}
 
 	update_sysmon_smem_pointers(smem_pointer_cdsp, CDSP, size);
@@ -510,6 +523,7 @@ static void sysmon_smem_init_slpi(void)
 		pr_err("%s:Failed to get fetch sleep data from SMEM for SLPI: %ld, size: %lu\n",
 				__func__, PTR_ERR(g_sysmon_stats.sleep_stats_slpi), size);
 		g_sysmon_stats.smem_init_slpi = false;
+		g_sysmon_stats.sleep_stats_slpi = NULL;	/* xpeng: no ERR_PTR for the show() checks */
 	}
 
 	g_sysmon_stats.sleep_lpi_slpi = qcom_smem_get(SLPI,
@@ -520,6 +534,7 @@ static void sysmon_smem_init_slpi(void)
 		pr_err("%s:Failed to get fetch LPI sleep data from SMEM for SLPI: %ld, size: %lu\n",
 				__func__, PTR_ERR(g_sysmon_stats.sleep_lpi_slpi), size);
 		g_sysmon_stats.smem_init_slpi = false;
+		g_sysmon_stats.sleep_lpi_slpi = NULL;	/* xpeng: no ERR_PTR for the show() checks */
 	}
 
 	smem_pointer_slpi = qcom_smem_get(SLPI,
@@ -529,6 +544,10 @@ static void sysmon_smem_init_slpi(void)
 	if (IS_ERR_OR_NULL(smem_pointer_slpi) || !size) {
 		pr_err("%s:Failed to get fetch data from SMEM for SLPI: %ld, size: %lu\n",
 				__func__, PTR_ERR(smem_pointer_slpi), size);
+		g_sysmon_stats.smem_init_slpi = false;
+		/* xpeng: as ADSP/CDSP, never hand the error pointer to
+		 * update_sysmon_smem_pointers() */
+		return;
 	}
 
 	update_sysmon_smem_pointers(smem_pointer_slpi, SLPI, size);

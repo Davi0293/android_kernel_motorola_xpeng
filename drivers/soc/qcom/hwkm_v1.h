@@ -23,6 +23,12 @@ struct ice_mmio_data {
 	struct device *dev;
 	void __iomem *km_base;
 	struct resource *km_res;
+	/*
+	 * xpeng 6.6 (lahaina): ICE HWKM slave from the hwkm node's "ice_slave"
+	 * reg. The UFS "ice" window is only 0x8000 long on lahaina, so
+	 * ICE base + QCOM_ICE_HWKM_REG_OFFSET lies outside its mapping.
+	 */
+	void __iomem *ice_slave_dt;
 	struct list_head clk_list_head;
 	bool is_hwkm_clk_available;
 	bool is_hwkm_enabled;

@@ -153,6 +153,15 @@ config PHY_QCOM_UFS_QRBTC_SDM845
 	  No low power mode support is present.
 	  Doesn't restrict number of lanes.
 
+config PHY_QCOM_UFS_V4_LAHAINA
+	tristate "Qualcomm Technologies, Inc. UFS V4 LAHAINA"
+	depends on PHY_QCOM_UFS
+	help
+	  Support for the UFS QMP v4 PHY of QCOM Lahaina (SM8350) chipsets,
+	  compatible "qcom,ufs-phy-qmp-v4-lahaina", with the lahaina
+	  calibration tables (they differ from waipio).
+	  To compile this driver as a module, choose M here.
+
 config PHY_QCOM_UFS_V4_NIOBE
 	tristate "Qualcomm Technologies, Inc. UFS Niobe Phy Driver"
 	depends on PHY_QCOM_UFS

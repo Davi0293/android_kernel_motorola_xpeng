@@ -15,9 +15,19 @@
 /* Default disabled for now until it has some more testing on the different
  * iommu combinations that can be paired with the driver:
  */
-static bool enable_eviction = true;
+/*
+ * xpeng: off by default. The gen8 (8xx) userspace through tools/xgsl lists each buffer only in the first submit that
+ * maps it (its own lists carry every buffer of the context: 2000+ per submit, 8-10 ms of kernel time each); an
+ * evicted buffer that is not listed again would fault. Userspace asks with MSM_PARAM_XPENG_EVICTION.
+ */
+static bool enable_eviction = false;
 MODULE_PARM_DESC(enable_eviction, "Enable swappable GEM buffers");
 module_param(enable_eviction, bool, 0600);
+
+bool msm_gem_eviction_enabled(void)
+{
+	return enable_eviction;
+}
 
 static bool can_swap(void)
 {

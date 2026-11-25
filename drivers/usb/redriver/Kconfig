@@ -21,4 +21,14 @@ config USB_REDRIVER_NB7VPQ904M
 	  it have i2c program interface.
 	  Say Y/M here if you want to support it.
 
+config USB_REDRIVER_PS5169
+	tristate "Parade PS5169 USB 3.1 Gen2 / DP Type-C linear redriver"
+	depends on I2C
+	select REGMAP_I2C
+	select USB_REDRIVER
+	help
+	  Parade PS5169 Type-C linear redriver for USB 3.1 Gen2 and
+	  DisplayPort alt mode (moto g200 "xpeng"), driven by dwc3-msm
+	  through the USB redriver core.
+
 endmenu

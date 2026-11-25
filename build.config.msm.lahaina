@@ -1,0 +1,64 @@
+################################################################################
+## lahaina (SM8350) / moto g200 "xpeng" on the 6.6 tree -- DOCUMENTATION ONLY.
+##
+## xpeng does not build through build/build.sh or Kleaf. The real flow is the
+## plain-make script /media/davixpeng/500/claude/build-xpeng66.sh plus the v3
+## packager (6.6 copy of pack-xpeng.sh). This file records the same facts in
+## build.config form so the target is described next to build.config.msm.parrot.
+## Nothing in the tree sources it (no lahaina.bzl / define_msm_la target).
+##
+## Build (parrot-map 07-build-packaging.md sec.8, R1/R2):
+##   toolchain  clang-r510928 (build.config.constants), LLVM=1 LLVM_IAS=1 ARCH=arm64,
+##              KCFLAGS=-D__ANDROID_COMMON_KERNEL__ (build.config.common);
+##              no CROSS_COMPILE (scripts/Makefile.clang sets --target), no
+##              CROSS_COMPILE_COMPAT (COMPAT_VDSO uses clang+lld directly).
+##   O=         /media/davixpeng/500/claude/out/xpeng-6.6 (never in-tree; all
+##              in-tree modules and M= techpacks must use this same O= so vermagic
+##              and Module.symvers match the Image).
+##   config     gki_defconfig
+##              + merge_config.sh -m of, in this order:
+##                arch/arm64/configs/vendor/lahaina_perf.config
+##                arch/arm64/configs/vendor/ext_config/moto-lahaina.config
+##                arch/arm64/configs/vendor/ext_config/moto-lahaina-xpeng.config
+##                arch/arm64/configs/vendor/ext_config/debug-lahaina-xpeng.config
+##              + olddefconfig
+##              (the moto ext_config fragments have no build.config hook in 6.6,
+##              parrot-map 03-config.md R9, so the script passes them explicitly)
+##   build      make Image modules dtbs (dtbs come from the DT6 repo through the
+##              arch/arm64/boot/dts/vendor symlink); techpacks with M= per 07 R3.
+##   bring-up   LTO none, kCFI off, BTF off (no pahole on the host), pstore ramoops
+##              console/pmsg built in (debug-lahaina-xpeng.config).
+##
+## Packaging (07 sec.5, R6): boot image header v3, as on 5.10 xpeng -- the
+## xpeng ABL parses v3. No bootconfig section, no init_boot, no system_dlkm:
+##   boot.img        Image + LineageOS generic ramdisk (--header_version 3)
+##   vendor_boot.img vendor ramdisk (first-stage modules) + base dtb, every
+##                   androidboot.* on --vendor_cmdline (ABL appends its own)
+##   dtbo.img        board overlay (mkdtboimg.py)
+## The "bootconfig" word in the GKI CONFIG_CMDLINE is a no-op without a
+## bootconfig blob. 6.6 modules go to vendor_boot / vendor_dlkm only, never odm.
+################################################################################
+
+MSM_ARCH=lahaina
+VARIANTS=(perf)
+[ -z "${VARIANT}" ] && VARIANT=perf
+
+BOOT_IMAGE_HEADER_VERSION=3
+BASE_ADDRESS=0x80000000
+PAGE_SIZE=4096
+DT_OVERLAY_SUPPORT=1
+# no bootconfig (header v3): androidboot.* stay on the vendor cmdline
+# no BUILD_INIT_BOOT_IMG, no PREPARE_SYSTEM_DLKM (xpeng has neither partition)
+BUILD_VENDOR_DLKM=1
+
+# 6.6 serial console is upstream qcom_geni_serial (ttyMSM0); 5.10 used
+# earlycon=msm_geni_serial,0x0098C000. The xpeng UART node stays disabled.
+if [ "${KERNEL_CMDLINE_CONSOLE_AUTO}" != "0" ]; then
+	KERNEL_VENDOR_CMDLINE+=' console=ttyMSM0,115200n8'
+fi
+
+DEFCONFIG=gki_defconfig
+MSM_CONFIG_FRAGMENTS="arch/arm64/configs/vendor/lahaina_perf.config \
+arch/arm64/configs/vendor/ext_config/moto-lahaina.config \
+arch/arm64/configs/vendor/ext_config/moto-lahaina-xpeng.config \
+arch/arm64/configs/vendor/ext_config/debug-lahaina-xpeng.config"

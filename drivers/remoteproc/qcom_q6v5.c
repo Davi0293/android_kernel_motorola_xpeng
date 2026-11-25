@@ -290,16 +290,25 @@ int qcom_q6v5_request_stop(struct qcom_q6v5 *q6v5, struct qcom_sysmon *sysmon)
 {
 	int ret;
 
+	bool crashed = q6v5->rproc->state == RPROC_CRASHED;
+
 	q6v5->running = false;
 
-	/* Don't perform SMP2P dance if remote isn't running */
-	if (qcom_sysmon_shutdown_acked(sysmon) || (q6v5->rproc->state != RPROC_RUNNING))
+	/*
+	 * Don't perform SMP2P dance if remote isn't running.
+	 * xpeng (lahaina, 2026-11-12): also ask a CRASHED remote to stop, with a short timeout. A crash
+	 * report does not mean the DSP is halted (debugfs crash, or a fault the DSP survives); TZ's
+	 * pas_shutdown of a still-running lahaina ADSP (LPASS) hard-hangs the SoC, while a stop-acked
+	 * one shuts down fine. A really dead DSP only costs the timeout.
+	 */
+	if (qcom_sysmon_shutdown_acked(sysmon) ||
+	    (q6v5->rproc->state != RPROC_RUNNING && !crashed))
 		return 0;
 
 	qcom_smem_state_update_bits(q6v5->state,
 				    BIT(q6v5->stop_bit), BIT(q6v5->stop_bit));
 
-	ret = wait_for_completion_timeout(&q6v5->stop_done, 5 * HZ);
+	ret = wait_for_completion_timeout(&q6v5->stop_done, crashed ? HZ : 5 * HZ);
 
 	qcom_smem_state_update_bits(q6v5->state, BIT(q6v5->stop_bit), 0);
 

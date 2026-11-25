@@ -400,6 +400,19 @@
 #define SOC_ENUM_SINGLE_VIRT_DECL(name, xtexts) \
 	const struct soc_enum name = SOC_ENUM_SINGLE_VIRT(ARRAY_SIZE(xtexts), xtexts)
 
+/* DAI Link Host Mode Support (QTI, lahaina Elite audio) */
+#define SND_SOC_DAI_LINK_NO_HOST		0x1
+#define SND_SOC_DAI_LINK_OPT_HOST		0x2
+
+/* QTI: DPCM ops a DAI link may run asynchronously (run synchronously here) */
+enum snd_soc_async_ops {
+	ASYNC_DPCM_SND_SOC_OPEN = 1 << 0,
+	ASYNC_DPCM_SND_SOC_CLOSE = 1 << 1,
+	ASYNC_DPCM_SND_SOC_PREPARE = 1 << 2,
+	ASYNC_DPCM_SND_SOC_HW_PARAMS = 1 << 3,
+	ASYNC_DPCM_SND_SOC_FREE = 1 << 4,
+};
+
 struct device_node;
 struct snd_jack;
 struct snd_soc_card;
@@ -522,6 +535,9 @@ int snd_soc_tdm_params_to_bclk(struct snd_pcm_hw_params *params,
 int snd_soc_set_runtime_hwparams(struct snd_pcm_substream *substream,
 	const struct snd_pcm_hardware *hw);
 
+void snd_soc_card_change_online_state(struct snd_soc_card *soc_card,
+				      int online);
+
 struct snd_ac97 *snd_soc_alloc_ac97_component(struct snd_soc_component *component);
 struct snd_ac97 *snd_soc_new_ac97_component(struct snd_soc_component *component,
 	unsigned int id, unsigned int id_mask);
@@ -626,6 +642,8 @@ struct snd_soc_pcm_stream {
 	unsigned int channels_min;	/* min channels */
 	unsigned int channels_max;	/* max channels */
 	unsigned int sig_bits;		/* number of bits of content */
+	/* xpeng: QTI 5.4 field, the lahaina Elite audio DAIs route by it */
+	const char *aif_name;		/* DAPM AIF widget name */
 };
 
 /* SoC audio ops */
@@ -752,6 +770,15 @@ struct snd_soc_dai_link {
 
 	/* This DAI link can route to other DAI links at runtime (Frontend)*/
 	unsigned int dynamic:1;
+
+	/* QTI: this DAI link can be reconfigured at runtime (Backend) */
+	unsigned int dynamic_be:1;
+
+	/* QTI: no host IO (no pcm data is copied to/from host) */
+	unsigned int no_host_mode:2;
+
+	/* QTI: ops that may be started asynchronously (not used by the core) */
+	enum snd_soc_async_ops async_ops;
 
 	/* DPCM capture and Playback support */
 	unsigned int dpcm_capture:1;

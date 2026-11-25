@@ -503,6 +503,26 @@ static int soc_compr_get_metadata(struct snd_compr_stream *cstream,
 	return snd_soc_component_compr_get_metadata(cstream, metadata);
 }
 
+/* QTI: gapless next track codec data, to the first component handling it */
+static int soc_compr_set_next_track_param(struct snd_compr_stream *cstream,
+					  union snd_codec_options *codec_options)
+{
+	struct snd_soc_pcm_runtime *rtd = cstream->private_data;
+	struct snd_soc_component *component;
+	int i;
+
+	for_each_rtd_components(rtd, i, component) {
+		if (!component->driver->compress_ops ||
+		    !component->driver->compress_ops->set_next_track_param)
+			continue;
+
+		return component->driver->compress_ops->set_next_track_param(
+			component, cstream, codec_options);
+	}
+
+	return -ENOTTY;
+}
+
 /* ASoC Compress operations */
 static struct snd_compr_ops soc_compr_ops = {
 	.open		= soc_compr_open,
@@ -511,6 +531,7 @@ static struct snd_compr_ops soc_compr_ops = {
 	.set_metadata   = soc_compr_set_metadata,
 	.get_metadata	= soc_compr_get_metadata,
 	.get_params	= soc_compr_get_params,
+	.set_next_track_param = soc_compr_set_next_track_param,
 	.trigger	= soc_compr_trigger,
 	.pointer	= soc_compr_pointer,
 	.ack		= soc_compr_ack,
@@ -526,6 +547,7 @@ static struct snd_compr_ops soc_compr_dyn_ops = {
 	.get_params	= soc_compr_get_params,
 	.set_metadata   = soc_compr_set_metadata,
 	.get_metadata	= soc_compr_get_metadata,
+	.set_next_track_param = soc_compr_set_next_track_param,
 	.trigger	= soc_compr_trigger_fe,
 	.pointer	= soc_compr_pointer,
 	.ack		= soc_compr_ack,
@@ -660,6 +682,21 @@ int snd_soc_new_compress(struct snd_soc_pcm_runtime *rtd, int num)
 
 	rtd->compr = compr;
 	compr->private_data = rtd;
+
+	/*
+	 * QTI: compress FEs get the component constructor too; msm-compress
+	 * registers its per-stream controls there (5.4 AUDIO_QGKI).
+	 */
+	for_each_rtd_components(rtd, i, component) {
+		if (!component->driver->pcm_construct)
+			continue;
+		ret = component->driver->pcm_construct(component, rtd);
+		if (ret < 0) {
+			dev_err(rtd->card->dev,
+				"Compress ASoC: pcm constructor failed: %d\n", ret);
+			return ret;
+		}
+	}
 
 	dev_dbg(rtd->card->dev, "Compress ASoC: %s <-> %s mapping ok\n",
 		codec_dai->name, cpu_dai->name);

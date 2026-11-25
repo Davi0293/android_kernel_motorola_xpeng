@@ -7,6 +7,7 @@
 #include <ufs/ufshcd-crypto.h>
 #include "ufs-qcom.h"
 #include <soc/qcom/ice.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 
 /* Blk-crypto modes supported by UFS crypto */
 static const struct ufs_crypto_alg_entry {
@@ -48,6 +49,21 @@ static int ufshcd_qti_crypto_keyslot_program(struct blk_crypto_profile *profile,
 
 	if (WARN_ON(cap_idx < 0))
 		return -EOPNOTSUPP;
+
+	/*
+	 * xpeng 6.6: the ICE/HWKM code writes CRYPTOCFG.capidx =
+	 * QCOM_SCM_ICE_CIPHER_AES_256_XTS, 5.10/5.4 wrote this CCAP index.
+	 * Data written by one kernel is only readable by the other if both
+	 * agree; log it once so the FBE cross-test can check.
+	 */
+	if (cap_idx != QCOM_SCM_ICE_CIPHER_AES_256_XTS)
+		dev_warn_once(hba->dev,
+			      "xpeng: AES-256-XTS CCAP index %d != ICE capidx %d (5.10 data incompatible)\n",
+			      cap_idx, QCOM_SCM_ICE_CIPHER_AES_256_XTS);
+	else
+		dev_info_once(hba->dev,
+			      "xpeng: wrapped key: CCAP index %d, dusize mask 0x%x\n",
+			      cap_idx, data_unit_mask);
 
 	cfg.data_unit_size = data_unit_mask;
 	cfg.crypto_cap_idx = cap_idx;
@@ -123,10 +139,24 @@ static int ufshcd_qti_crypto_derive_sw_secret(struct blk_crypto_profile *profile
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
+	/*
+	 * xpeng 6.6: the lahaina HWKM v1 path drives the ICE HWKM slave
+	 * registers directly, so the UFS/ICE clocks must be on (as 5.10 did);
+	 * blk_crypto_hw_enter() only resumes the device, clock gating is
+	 * separate.
+	 */
+	if (host->reset_in_progress) {
+		pr_err("UFS host reset in progress, state = 0x%x\n",
+		       hba->ufshcd_state);
+		return -EINVAL;
+	}
+
+	ufshcd_hold(hba);
 	err = qcom_ice_derive_sw_secret(host->ice, wkey, wkey_size, sw_secret);
 	if (err)
 		pr_err("%s: error deriving software secret, err = %d\n",
 		       __func__, err);
+	ufshcd_release(hba);
 
 	return err;
 }

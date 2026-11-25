@@ -121,10 +121,22 @@ struct msm_gem_vma *msm_gem_vma_new(struct msm_gem_address_space *aspace)
 }
 
 /* Initialize a new vma and allocate an iova for it */
+/*
+ * xpeng (8xx GPU stack): GPU addresses of buffers >= 64 KiB are 64 KiB aligned. The 8xx userspace GSL DRM
+ * backend emulates kgsl's KGSL_MEMALIGN by over-allocating and aligning the GPU address inside the buffer, but
+ * its CPU pointer keeps pointing at the buffer start: CPU writes through it (e.g. glTexSubImage2D of large 8bpp
+ * textures) landed up to 60 KiB before the data the GPU reads (2026-11-18: garbled text in every glyph atlas).
+ * kgsl aligns such allocations itself; with an aligned address the backend's adjustment is zero.
+ */
+static bool iova_align_64k = true;
+module_param(iova_align_64k, bool, 0644);
+MODULE_PARM_DESC(iova_align_64k, "64 KiB aligned GPU addresses for buffers >= 64 KiB (8xx userspace)");
+
 int msm_gem_vma_init(struct msm_gem_vma *vma, int size,
 		u64 range_start, u64 range_end)
 {
 	struct msm_gem_address_space *aspace = vma->aspace;
+	u64 align = iova_align_64k && size >= SZ_64K ? SZ_64K : PAGE_SIZE;
 	int ret;
 
 	if (GEM_WARN_ON(!aspace))
@@ -135,8 +147,14 @@ int msm_gem_vma_init(struct msm_gem_vma *vma, int size,
 
 	spin_lock(&aspace->lock);
 	ret = drm_mm_insert_node_in_range(&aspace->mm, &vma->node,
-					  size, PAGE_SIZE, 0,
+					  size, align, 0,
 					  range_start, range_end, 0);
+	/* fixed or tight ranges (GMU buffers at set addresses) may not fit an aligned node: page alignment then
+	 * (aligning those made a6xx_gmu_init fail and its error path oops, 2026-11-18) */
+	if (ret == -ENOSPC && align > PAGE_SIZE)
+		ret = drm_mm_insert_node_in_range(&aspace->mm, &vma->node,
+						  size, PAGE_SIZE, 0,
+						  range_start, range_end, 0);
 	spin_unlock(&aspace->lock);
 
 	if (ret)

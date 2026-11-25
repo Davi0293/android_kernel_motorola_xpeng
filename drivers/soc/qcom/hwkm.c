@@ -1145,6 +1145,21 @@ static int qti_hwkm_get_device_tree_data(struct platform_device *pdev,
 		goto out;
 	}
 
+	/*
+	 * xpeng 6.6: optional ICE HWKM slave window (lahaina: 0x1d90000, right
+	 * after the 0x8000-long ICE window). Mapped without claiming it, as
+	 * 5.10 hwkm-lahaina.c did, so a DT that also covers it from the UFS
+	 * "ice" reg keeps working.
+	 */
+	{
+		struct resource *ice_res = platform_get_resource_byname(pdev,
+					IORESOURCE_MEM, "ice_slave");
+
+		if (ice_res)
+			hwkm_dev->ice_slave_dt = devm_ioremap(dev,
+					ice_res->start, resource_size(ice_res));
+	}
+
 	hwkm_dev->is_hwkm_clk_available = of_property_read_bool(
 				dev->of_node, "qcom,enable-hwkm-clk");
 
@@ -1329,13 +1344,19 @@ static int qti_hwkm_init(const struct ice_mmio_data *mmio_data)
 	int ret = 0;
 
 	pr_debug("%s %d: HWKM init starts\n", __func__, __LINE__);
-	if (!mmio_data->ice_hwkm_mmio || !mmio_data->ice_base_mmio) {
+	/*
+	 * xpeng 6.6: the init sequence only touches the ICE HWKM slave and the
+	 * KM master; the ICE base is not needed (derive_raw_secret may run
+	 * before any key was programmed, as on 5.10).
+	 */
+	if (!mmio_data_ref || !mmio_data->ice_hwkm_mmio) {
 		pr_err("%s: HWKM ICE slave mmio invalid\n", __func__);
 		return -EINVAL;
 	}
 
 	mmio_data_ref->ice_hwkm_mmio = mmio_data->ice_hwkm_mmio;
-	mmio_data_ref->ice_base_mmio = mmio_data->ice_base_mmio;
+	if (mmio_data->ice_base_mmio)
+		mmio_data_ref->ice_base_mmio = mmio_data->ice_base_mmio;
 
 	ret = qti_hwkm_ice_init_sequence(mmio_data_ref);
 	if (ret) {
@@ -1362,8 +1383,43 @@ static int qcom_hwkm_get_mmio_data(struct ice_mmio_data *data, void __iomem *bas
 		pr_err("%s: ICE value invalid\n", __func__);
 		return -EINVAL;
 	}
+	if (!mmio_data_ref) {
+		pr_err("%s: HWKM device not probed\n", __func__);
+		return -ENODEV;
+	}
+	memset(data, 0, sizeof(*data));
 	data->ice_base_mmio = base;
-	data->ice_hwkm_mmio = base + QCOM_ICE_HWKM_REG_OFFSET;
+	/*
+	 * xpeng 6.6: prefer the DT ICE HWKM slave window; base + 0x8000 is only
+	 * valid when the consumer's "ice" reg covers the slave (not on lahaina).
+	 */
+	if (mmio_data_ref->ice_slave_dt)
+		data->ice_hwkm_mmio = mmio_data_ref->ice_slave_dt;
+	else
+		data->ice_hwkm_mmio = base + QCOM_ICE_HWKM_REG_OFFSET;
+
+	return 0;
+}
+
+/*
+ * xpeng 6.6: (re)initialize the ICE HWKM slave and its TP key when the slave
+ * lost its state (first use, ICE reset or power collapse). The caller holds
+ * the HWKM clock (SET_TPKEY goes through the KM master) and the UFS clocks.
+ */
+static int qti_hwkm_ensure_init(const struct ice_mmio_data *mmio_data)
+{
+	int err;
+
+	if (!qti_hwkm_init_required(mmio_data) &&
+	    qti_hwkm_is_ice_tpkey_set(mmio_data))
+		return 0;
+
+	err = qti_hwkm_init(mmio_data);
+	if (err) {
+		pr_err("%s: Error with HWKM init %d\n", __func__, err);
+		return -EINVAL;
+	}
+	qti_hwkm_init_done = true;
 
 	return 0;
 }
@@ -1524,14 +1580,19 @@ int qcom_hwkm_program_key(void __iomem *base,
 		return -EINVAL;
 	}
 
-	if (qti_hwkm_init_required(&mmio_data) || !qti_hwkm_is_ice_tpkey_set(&mmio_data)) {
-		err = qti_hwkm_init(&mmio_data);
-		if (err) {
-			pr_err("%s: Error with HWKM init %d\n", __func__, err);
-			return -EINVAL;
-		}
-		qti_hwkm_init_done = true;
+	/*
+	 * xpeng 6.6: the init sends SET_TPKEY through the KM master, so vote
+	 * the HWKM clock first (5.10/5.4 did; 6.6 ran it unclocked).
+	 */
+	err = qti_hwkm_clocks(true);
+	if (err) {
+		pr_err("%s: Error enabling clocks %d\n", __func__, err);
+		return err;
 	}
+	err = qti_hwkm_ensure_init(&mmio_data);
+	qti_hwkm_clocks(false);
+	if (err)
+		return err;
 
 	return qcom_hwkm_program_key_v1(&mmio_data, key, slot, data_unit_mask, capid);
 }
@@ -1603,11 +1664,43 @@ int qcom_hwkm_derive_raw_secret_platform(
 		return 0;
 	}
 
+	if (!mmio_data_ref) {
+		pr_err("%s: HWKM device not probed\n", __func__);
+		return -ENODEV;
+	}
+
 	err_program = qti_hwkm_clocks(true);
 	if (err_program) {
 		pr_err("%s: Error enabling clocks %d\n", __func__,
 							err_program);
 		return err_program;
+	}
+
+	/*
+	 * xpeng 6.6: as 5.10 hwkm-lahaina, this path gets no ICE mmio and may
+	 * run before any key was programmed (ICE slave mmio still NULL) or
+	 * after the ICE lost its state: use the known/DT slave window and
+	 * (re)initialize the slave and TP key when needed. UFS clocks are held
+	 * by the caller (ufshcd_qti_crypto_derive_sw_secret).
+	 */
+	{
+		struct ice_mmio_data mmio_data = {
+			.ice_base_mmio = mmio_data_ref->ice_base_mmio,
+			.ice_hwkm_mmio = mmio_data_ref->ice_hwkm_mmio ?
+					 mmio_data_ref->ice_hwkm_mmio :
+					 mmio_data_ref->ice_slave_dt,
+		};
+
+		if (!mmio_data.ice_hwkm_mmio) {
+			pr_err("%s: HWKM ICE slave mmio unknown\n", __func__);
+			qti_hwkm_clocks(false);
+			return -ENODEV;
+		}
+		err_program = qti_hwkm_ensure_init(&mmio_data);
+		if (err_program) {
+			qti_hwkm_clocks(false);
+			return err_program;
+		}
 	}
 
 	/* Failsafe, clear GP_KEYSLOT incase it is not empty for any reason */
@@ -1659,19 +1752,30 @@ int qcom_hwkm_derive_raw_secret_platform(
 		pr_err("%s: Error deriving secret %d, slot %d\n", __func__,
 					err_program, RAW_SECRET_KEYSLOT);
 		err_program = -EINVAL;
+		goto clear_slots;
 	}
 
-	/* Read the KDF key for raw secret */
+	/*
+	 * Read the KDF key for raw secret.
+	 * xpeng 6.6: a KDF error is no longer overwritten by the read result,
+	 * and nothing is copied from an unfilled (uninitialised) response.
+	 */
+	memset(&cmd_read, 0, sizeof(cmd_read));
+	memset(&rsp_read, 0, sizeof(rsp_read));
 	cmd_read.op = KEY_SLOT_RDWR;
 	cmd_read.rdwr.slot = RAW_SECRET_KEYSLOT;
 	cmd_read.rdwr.is_write = false;
 	err_program = qti_hwkm_handle_cmd(&cmd_read, &rsp_read);
-	if (err_program) {
-		pr_err("%s: Error with key read %d\n", __func__, err_program);
+	if (err_program || rsp_read.rdwr.sz < secret_size) {
+		pr_err("%s: Error with key read %d (size %zu)\n", __func__,
+		       err_program, rsp_read.rdwr.sz);
 		err_program = -EINVAL;
+	} else {
+		memcpy(secret, rsp_read.rdwr.key, secret_size);
 	}
-	memcpy(secret, rsp_read.rdwr.key, rsp_read.rdwr.sz);
+	memzero_explicit(&rsp_read, sizeof(rsp_read));
 
+clear_slots:
 	err_clear = qcom_hwkm_evict_slot(GP_KEYSLOT, false);
 	if (err_clear)
 		pr_err("%s: GP slot clear %d\n", __func__, err_clear);

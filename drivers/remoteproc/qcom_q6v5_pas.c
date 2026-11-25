@@ -2351,6 +2351,72 @@ static const struct adsp_data pineapple_mpss_resource = {
 	.dma_phys_below_32b = true,
 };
 
+/*
+ * xpeng: lahaina (SM8350) in the QCOM regulator style (cx/mx-supply + reg-names
+ * in DT, no proxy power domains), forward-ported from the 5.10 xpeng commit
+ * b76b955ad18f. Values come from the msm-5.4 qcom,pil-tz-generic nodes and
+ * match the upstream sm8350 resources (smem/pas/minidump/ssctl ids). The
+ * lahaina images are ELF32, so uses_elf64 stays false. No auto_boot: the odm
+ * rc / xpeng_rproc_boot start the DSPs.
+ * load_state must be non-NULL: qcom_q6v5_init() returns -EINVAL when the node
+ * has qcom,qmp and load_state is NULL. 5.10 sent nothing for cdsp; 6.6 sends
+ * "cdsp" as upstream sm8350_cdsp_resource does.
+ */
+static const struct adsp_data lahaina_adsp_resource = {
+	.crash_reason_smem = 423,
+	.firmware_name = "adsp.mdt",
+	.pas_id = 1,
+	.minidump_id = 5,
+	.uses_elf64 = false,
+	.auto_boot = false,
+	.load_state = "adsp",
+	.ssr_name = "lpass",
+	.sysmon_name = "adsp",
+	.ssctl_id = 0x14,
+};
+
+static const struct adsp_data lahaina_cdsp_resource = {
+	.crash_reason_smem = 601,
+	.firmware_name = "cdsp.mdt",
+	.pas_id = 18,
+	.minidump_id = 7,
+	.uses_elf64 = false,
+	.auto_boot = false,
+	.load_state = "cdsp",
+	.ssr_name = "cdsp",
+	.sysmon_name = "cdsp",
+	.ssctl_id = 0x17,
+};
+
+static const struct adsp_data lahaina_slpi_resource = {
+	.crash_reason_smem = 424,
+	.firmware_name = "slpi.mdt",
+	.pas_id = 12,
+	.uses_elf64 = false,
+	.auto_boot = false,
+	.load_state = "slpi",
+	.ssr_name = "dsps",
+	.sysmon_name = "slpi",
+	.ssctl_id = 0x16,
+};
+
+static const struct adsp_data lahaina_mpss_resource = {
+	.crash_reason_smem = 421,
+	.firmware_name = "modem.mdt",
+	.pas_id = 4,
+	.minidump_id = 3,
+	.uses_elf64 = false,
+	.auto_boot = false,
+	.load_state = "modem",
+	.ssr_name = "mpss",
+	.sysmon_name = "modem",
+	.ssctl_id = 0x12,
+	/*
+	 * no dma_phys_below_32b (needs a 2nd memory-region), no decrypt_shutdown /
+	 * both_dumps (parrot-only, TZ support on lahaina unverified)
+	 */
+};
+
 static const struct adsp_data parrot_adsp_resource = {
 	.crash_reason_smem = 423,
 	.firmware_name = "adsp.mdt",
@@ -2564,6 +2630,11 @@ static const struct of_device_id adsp_of_match[] = {
 	{ .compatible = "qcom,kera-adsp-pas", .data = &kera_adsp_resource},
 	{ .compatible = "qcom,kera-cdsp-pas", .data = &kera_cdsp_resource},
 	{ .compatible = "qcom,kera-modem-pas", .data = &kera_mpss_resource},
+	{ .compatible = "qcom,lahaina-adsp-pas", .data = &lahaina_adsp_resource},
+	{ .compatible = "qcom,lahaina-cdsp-pas", .data = &lahaina_cdsp_resource},
+	{ .compatible = "qcom,lahaina-slpi-pas", .data = &lahaina_slpi_resource},
+	{ .compatible = "qcom,lahaina-modem-pas", .data = &lahaina_mpss_resource},
+	{ .compatible = "qcom,lahaina-mpss-pas", .data = &lahaina_mpss_resource},
 	{ .compatible = "qcom,parrot-adsp-pas", .data = &parrot_adsp_resource},
 	{ .compatible = "qcom,parrot-cdsp-pas", .data = &parrot_cdsp_resource},
 	{ .compatible = "qcom,parrot-modem-pas", .data = &parrot_mpss_resource},

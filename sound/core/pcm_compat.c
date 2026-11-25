@@ -650,6 +650,15 @@ static long snd_pcm_ioctl_compat(struct file *file, unsigned int cmd, unsigned l
 	case SNDRV_PCM_IOCTL_CHANNEL_INFO_X32:
 		return snd_pcm_ioctl_channel_info_x32(substream, argp);
 #endif /* CONFIG_X86_X32_ABI */
+	default:
+		/* QTI: 32-bit audio HAL private 'C'/'U' ioctls */
+		if (_IOC_TYPE(cmd) == 'C' || _IOC_TYPE(cmd) == 'U') {
+			if (PCM_RUNTIME_CHECK(substream))
+				return -ENXIO;
+			if (!substream->ops->compat_ioctl)
+				return -ENOIOCTLCMD;
+			return substream->ops->compat_ioctl(substream, cmd, argp);
+		}
 	}
 
 	return -ENOIOCTLCMD;

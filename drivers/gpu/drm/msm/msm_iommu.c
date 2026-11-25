@@ -6,6 +6,7 @@
 
 #include <linux/adreno-smmu-priv.h>
 #include <linux/io-pgtable.h>
+#include <linux/qcom-iommu-util.h>
 #include "msm_drv.h"
 #include "msm_mmu.h"
 
@@ -394,6 +395,16 @@ static void msm_iommu_destroy(struct msm_mmu *mmu)
 	kfree(iommu);
 }
 
+/*
+ * xpeng: invalidate the GPU's whole TLB (its context bank, ASID 0 = every pagetable) from the CPU, through the
+ * SMMU driver (locked, sync with timeout + TBU dump on failure). Used at every GPU power-up.
+ */
+void msm_iommu_flush_all(struct msm_mmu *mmu)
+{
+	if (mmu && mmu->type == MSM_MMU_IOMMU)
+		iommu_flush_iotlb_all(to_msm_iommu(mmu)->domain);
+}
+
 static const struct msm_mmu_funcs funcs = {
 		.detach = msm_iommu_detach,
 		.map = msm_iommu_map,
@@ -413,6 +424,18 @@ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 		return NULL;
 
 	iommu_set_pgtable_quirks(domain, quirks);
+
+#if IS_ENABLED(CONFIG_QCOM_IOMMU_UTIL)
+	/*
+	 * xpeng: Qualcomm's arm-smmu (qsmmu-v500) stalls GPU context banks on fault by default and does not give
+	 * drm/msm the adreno set_stall/resume hooks. Terminate faulting transactions instead, keep processing
+	 * the ones after them (HUPCF) and only report (non-fatal), as kgsl does: a bad command stream must cost a
+	 * recovery, never a wedged bus (four hard resets on 2026-11-14/15 started from stalled GPU faults).
+	 */
+	if (qcom_iommu_set_fault_model(domain, QCOM_IOMMU_FAULT_MODEL_NON_FATAL |
+				       QCOM_IOMMU_FAULT_MODEL_NO_STALL | QCOM_IOMMU_FAULT_MODEL_HUPCF))
+		dev_warn(dev, "could not set the IOMMU fault model\n");
+#endif
 
 	iommu = kzalloc(sizeof(*iommu), GFP_KERNEL);
 	if (!iommu) {

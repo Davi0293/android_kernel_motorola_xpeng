@@ -326,6 +326,14 @@ config ARCH_PARROT
 	  PARROT chipset. If you do not wish to build a kernel that
 	  runs on this chipset or if you are unsure, say 'N' here.
 
+config ARCH_LAHAINA
+	bool "Enable Support for Qualcomm Technologies, Inc. LAHAINA"
+	depends on ARCH_QCOM
+	help
+	  This enables support for the Qualcomm Technologies, Inc.'s
+	  LAHAINA (SM8350) chipset. If you do not wish to build a kernel
+	  that runs on this chipset or if you are unsure, say 'N' here.
+
 config ARCH_RAVELIN
         bool "Enable Support for Qualcomm Technologies, Inc. RAVELIN"
         depends on ARCH_QCOM

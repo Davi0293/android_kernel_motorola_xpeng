@@ -668,6 +668,10 @@ struct dwc3_msm {
 	bool			force_disconnect;
 	bool			sleep_clk_bcr;
 	bool			dis_role_switch;
+
+	/* xpeng: qcom,force-adb-enable fallback, see dwc3_msm_force_adb_work() */
+	struct delayed_work	force_adb_work;
+	bool			role_switch_used;
 };
 
 #define USB_HSPHY_3P3_VOL_MIN		3050000 /* uV */
@@ -5151,6 +5155,7 @@ static int dwc3_msm_usb_role_switch_set_role(struct usb_role_switch *sw, enum us
 {
 	struct dwc3_msm *mdwc = usb_role_switch_get_drvdata(sw);
 
+	WRITE_ONCE(mdwc->role_switch_used, true);
 	return dwc3_msm_set_role(mdwc, role);
 }
 
@@ -6297,6 +6302,34 @@ static void vbus_regulator_get(struct dwc3_msm *mdwc)
 
 }
 
+/*
+ * xpeng (5.10 commit 5502b223b172): qcom,force-adb-enable starts device mode
+ * when nothing set a USB role. Starting it at probe ran the SS PHY before the
+ * PS5169 redriver had probed (lane guessed) and made UCSI's later DEVICE
+ * request a "no USB role change", so it is a delayed fallback: in normal boot
+ * UCSI sets the role (~6 s); LOS recovery runs no ADSP, hence no UCSI, and
+ * gets device mode (adb) from this work. The 6.6 QCOM glue has no
+ * force-adb-enable at all and, with a usb-role-switch, never starts a mode on
+ * its own (dwc3_msm_check_extcon_prop skips the default-mode block).
+ */
+static unsigned int force_adb_delay_ms = 15000;
+module_param(force_adb_delay_ms, uint, 0644);
+MODULE_PARM_DESC(force_adb_delay_ms,
+	"xpeng: qcom,force-adb-enable fallback delay after probe (ms)");
+
+static void dwc3_msm_force_adb_work(struct work_struct *w)
+{
+	struct dwc3_msm *mdwc = container_of(to_delayed_work(w),
+					     struct dwc3_msm, force_adb_work);
+
+	if (READ_ONCE(mdwc->role_switch_used))
+		return;
+
+	dev_err(mdwc->dev, "%s: no USB role set, force usb start device mode\n",
+		__func__);
+	dwc3_start_stop_device(mdwc, true);
+}
+
 static int dwc3_msm_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node, *dwc3_node;
@@ -6521,6 +6554,27 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 					    PM_QOS_DEFAULT_VALUE);
 
 	mdwc->force_disconnect = false;
+
+	/*
+	 * xpeng (msm-5.10 dwc3_msm_probe did this when it registered the role
+	 * switch; the 6.6 glue dropped it): role NONE once at probe. drd_state
+	 * is still UNDEFINED, so this queues sm_work, which runs
+	 * dwc3_msm_core_init(): the dwc3 core is populated and the UDC
+	 * (a600000.dwc3) exists right away, then the glue idles in LPM.
+	 * Without it, and with no UCSI role (LOS recovery: no ADSP), the core
+	 * and the UDC appeared only with the force-adb work below, i.e. after
+	 * recovery's one-shot `write /config/usb_gadget/g1/UDC`, which fails
+	 * with no UDC and is never retried: no adb.
+	 */
+	if (mdwc->role_switch)
+		dwc3_msm_set_role(mdwc, USB_ROLE_NONE);
+
+	if (of_property_read_bool(node, "qcom,force-adb-enable")) {
+		INIT_DELAYED_WORK(&mdwc->force_adb_work, dwc3_msm_force_adb_work);
+		schedule_delayed_work(&mdwc->force_adb_work,
+				msecs_to_jiffies(force_adb_delay_ms));
+	}
+
 	return 0;
 
 put_dwc3:
@@ -6554,6 +6608,8 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 
 	if (diag_dload)
 		iounmap(diag_dload);
+	if (mdwc->force_adb_work.work.func)
+		cancel_delayed_work_sync(&mdwc->force_adb_work);
 	usb_role_switch_unregister(mdwc->role_switch);
 
 	if (mdwc->dpdm_nb.notifier_call) {
@@ -7019,6 +7075,31 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		usb_role_switch_set_role(mdwc->dwc3_drd_sw, USB_ROLE_HOST);
 		if (dwc->dr_mode == USB_DR_MODE_OTG)
 			flush_work(&dwc->drd_work);
+
+		/*
+		 * xpeng (5.10 5502b223b172): the core only becomes a host
+		 * through its own role switch (usb-role-switch on the dwc3 core
+		 * node). Without it dwc3_drd_sw is NULL, the call above does
+		 * nothing, no xHCI exists and the code below dereferenced
+		 * dwc->xhci (NULL): a kernel panic on every OTG plug.
+		 */
+		if (!dwc->xhci) {
+			dev_err(mdwc->dev, "%s: no xHCI after host role switch (drd_sw %s)\n",
+				__func__, mdwc->dwc3_drd_sw ? "set" : "missing");
+			usb_unregister_notify(&mdwc->host_nb);
+			usb_phy_notify_disconnect(mdwc->hs_phy, USB_SPEED_HIGH);
+			if (mdwc->ss_phy->flags & PHY_HOST_MODE) {
+				usb_phy_notify_disconnect(mdwc->ss_phy,
+							  USB_SPEED_SUPER);
+				mdwc->ss_phy->flags &= ~PHY_HOST_MODE;
+			}
+			usb_redriver_notify_disconnect(mdwc->redriver);
+			mdwc->hs_phy->flags &= ~PHY_HOST_MODE;
+			pm_runtime_mark_last_busy(mdwc->dev);
+			pm_runtime_put_sync_autosuspend(mdwc->dev);
+			vbus_regulator_toggle(mdwc, false);
+			return -ENODEV;
+		}
 		dwc3_msm_override_pm_ops(&dwc->xhci->dev, mdwc->xhci_pm_ops, true);
 		mdwc->in_host_mode = true;
 		pm_runtime_use_autosuspend(&dwc->xhci->dev);
@@ -7104,6 +7185,13 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		usb_role_switch_set_role(mdwc->dwc3_drd_sw, USB_ROLE_DEVICE);
 		if (dwc->dr_mode == USB_DR_MODE_OTG)
 			flush_work(&dwc->drd_work);
+		/*
+		 * xpeng: the DEVICE switch above re-created the gadget, whose
+		 * UDC starts with vbus = true; keep the pullup gated until
+		 * dwc3_otg_start_peripheral() (see the stop path there).
+		 */
+		if (dwc->gadget)
+			usb_udc_vbus_handler(dwc->gadget, false);
 
 		dwc3_msm_switch_utmi(mdwc, false);
 		mdwc->hs_phy->flags &= ~PHY_HOST_MODE;
@@ -7219,6 +7307,16 @@ static int dwc3_otg_start_peripheral(struct dwc3_msm *mdwc, int on)
 		}
 
 		usb_role_switch_set_role(mdwc->dwc3_drd_sw, USB_ROLE_DEVICE);
+		/*
+		 * xpeng: device mode again, let the UDC core pull up. The 6.6
+		 * core deletes the gadget in host mode (dwc3_gadget_exit, with
+		 * dwc->gadget left stale) and re-creates it on the DEVICE role
+		 * switch: wait for that before using dwc->gadget.
+		 */
+		if (dwc->dr_mode == USB_DR_MODE_OTG)
+			flush_work(&dwc->drd_work);
+		if (dwc->gadget)
+			usb_udc_vbus_handler(dwc->gadget, true);
 		clk_set_rate(mdwc->core_clk, mdwc->core_clk_rate);
 
 		/*
@@ -7248,6 +7346,15 @@ static int dwc3_otg_start_peripheral(struct dwc3_msm *mdwc, int on)
 
 		dwc3_override_vbus_status(mdwc, false);
 		mdwc->in_device_mode = false;
+		/*
+		 * xpeng (5.10 5502b223b172): no pullups outside device mode.
+		 * Otherwise a UDC rebind from the gadget HAL right after a role
+		 * change runtime-resumes the core and restarts the gadget (core
+		 * soft reset, HS PHY re-init) in the middle of the switch to
+		 * host. The 6.6 UDC core applies this from its vbus_work.
+		 */
+		if (dwc->gadget)
+			usb_udc_vbus_handler(dwc->gadget, false);
 		usb_phy_notify_disconnect(mdwc->hs_phy, USB_SPEED_HIGH);
 		usb_phy_set_power(mdwc->hs_phy, 0);
 		usb_phy_notify_disconnect(mdwc->ss_phy, USB_SPEED_SUPER);

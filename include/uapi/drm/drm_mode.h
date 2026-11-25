@@ -124,6 +124,13 @@ extern "C" {
 #define  DRM_MODE_FLAG_PIC_AR_256_135 \
 			(DRM_MODE_PICTURE_ASPECT_256_135<<19)
 
+/*
+ * Qualcomm legacy (5.4 techpack) panel-mode bits, still read by 5.4-era SDM
+ * userspace from drm_mode_modeinfo.flags. Set by msm_drm dsi_drm.c.
+ */
+#define  QCOM_LEGACY_MODE_FLAG_VID_MODE_PANEL	(1<<29)
+#define  QCOM_LEGACY_MODE_FLAG_CMD_MODE_PANEL	(1<<30)
+
 #define  DRM_MODE_FLAG_ALL	(DRM_MODE_FLAG_PHSYNC |		\
 				 DRM_MODE_FLAG_NHSYNC |		\
 				 DRM_MODE_FLAG_PVSYNC |		\
@@ -136,6 +143,8 @@ extern "C" {
 				 DRM_MODE_FLAG_HSKEW |		\
 				 DRM_MODE_FLAG_DBLCLK |		\
 				 DRM_MODE_FLAG_CLKDIV2 |	\
+				 QCOM_LEGACY_MODE_FLAG_VID_MODE_PANEL | \
+				 QCOM_LEGACY_MODE_FLAG_CMD_MODE_PANEL | \
 				 DRM_MODE_FLAG_3D_MASK)
 
 /* DPMS flags */
