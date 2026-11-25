@@ -567,6 +567,13 @@ static int ucsi_setup(struct ucsi_dev *udev)
 
 	ucsi_set_drvdata(udev->ucsi, udev);
 
+	/*
+	 * xpeng: the lahaina (SM8350) PPM hangs on partner GET_PDOS while sourcing (hub -> role stuck at host);
+	 * upstream ucsi_glink sets the same quirk for sm8350-pmic-glink.
+	 */
+	if (of_machine_is_compatible("qcom,lahaina"))
+		udev->ucsi->quirks |= UCSI_NO_PARTNER_PDOS;
+
 	rc = ucsi_register(udev->ucsi);
 	if (rc) {
 		dev_err(udev->dev, "ucsi_register failed rc=%d\n", rc);

@@ -1425,6 +1425,13 @@ static int battery_psy_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
 		return battery_psy_set_charge_end_threshold(bcdev,
 								pval->intval);
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		/*
+		 * xpeng: the vendor's thermal-engine (5.x interface) throttles charging by writing a thermal level
+		 * (0..num_thermal_levels) here; 6.6 only offers the "battery" cooling device, which this mirrors.
+		 * Reads still return the firmware's limit (uA), which Moto's mmi_charger uses.
+		 */
+		return battery_psy_set_charge_current(bcdev, pval->intval);
 	default:
 		return -EINVAL;
 	}
@@ -1438,6 +1445,7 @@ static int battery_psy_prop_is_writeable(struct power_supply *psy,
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		return 1;
 	default:
 		break;

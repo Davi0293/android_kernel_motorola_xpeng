@@ -600,6 +600,17 @@ static int ucsi_read_pdos(struct ucsi_connector *con,
 	u64 command;
 	int ret;
 
+	/*
+	 * xpeng (upstream v6.10): some Qualcomm PPMs (lahaina among them) stop answering when asked for the partner's
+	 * PDOs while the port is the source, e.g. behind a bus-powered USB-C hub: every later command times out and the
+	 * USB role stays host until a reboot. Their sink PDOs are not needed either.
+	 */
+	if (is_partner &&
+	    ucsi->quirks & UCSI_NO_PARTNER_PDOS &&
+	    ((con->status.flags & UCSI_CONSTAT_PWR_DIR) ||
+	     !is_source(role)))
+		return 0;
+
 	command = UCSI_COMMAND(UCSI_GET_PDOS) | UCSI_CONNECTOR_NUMBER(con->num);
 	command |= UCSI_GET_PDOS_PARTNER_PDO(is_partner);
 	command |= UCSI_GET_PDOS_PDO_OFFSET(offset);

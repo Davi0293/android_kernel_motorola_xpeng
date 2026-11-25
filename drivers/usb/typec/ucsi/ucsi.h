@@ -331,6 +331,10 @@ struct ucsi {
 #define EVENT_PENDING	0
 #define COMMAND_PENDING	1
 #define ACK_PENDING	2
+
+	/* xpeng: platform quirks, as upstream "usb: typec: ucsi: add a quirk to skip reading partner PDOs" (v6.10) */
+	unsigned long quirks;
+#define UCSI_NO_PARTNER_PDOS	BIT(0)	/* Don't read partner's PDOs */
 };
 
 #define UCSI_MAX_SVID		5
