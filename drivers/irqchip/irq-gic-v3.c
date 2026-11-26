@@ -75,6 +75,14 @@ static DEFINE_STATIC_KEY_FALSE(gic_arm64_2941627_erratum);
 static struct gic_chip_data gic_data __read_mostly;
 static DEFINE_STATIC_KEY_TRUE(supports_deactivate_key);
 
+/*
+ * xpeng (lahaina): the Haven/Gunyah hypervisor emulates the distributor, and re-pending an interrupt
+ * through GICD_ISPENDR can stall the whole hypervisor until the watchdog resets the SoC. Seen with the
+ * touch wake interrupt replayed on resume from s2idle (and on 5.10 with IPA and PCIe). With this key
+ * gic_retrigger() leaves the replay to genirq, which runs the handlers in hard irq context.
+ */
+static DEFINE_STATIC_KEY_FALSE(gic_no_hw_retrigger);
+
 #define GIC_ID_NR	(1U << GICD_TYPER_ID_BITS(gic_data.rdists.gicd_typer))
 #define GIC_LINE_NR	min(GICD_TYPER_SPIS(gic_data.rdists.gicd_typer), 1020U)
 #define GIC_ESPI_NR	GICD_TYPER_ESPIS(gic_data.rdists.gicd_typer)
@@ -1457,6 +1465,8 @@ static int gic_set_affinity(struct irq_data *d, const struct cpumask *mask_val,
 
 static int gic_retrigger(struct irq_data *data)
 {
+	if (static_branch_unlikely(&gic_no_hw_retrigger))
+		return 0;	/* genirq replays it in hard irq context (kernel/irq/resend.c) */
 	return !gic_irq_set_irqchip_state(data, IRQCHIP_STATE_PENDING, true);
 }
 
@@ -2266,6 +2276,19 @@ static void __iomem *gic_of_iomap(struct device_node *node, int idx,
 	return base ?: IOMEM_ERR_PTR(-ENOMEM);
 }
 
+static void __init gic_check_hypervisor(void)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "qcom,haven-hypervisor");
+
+	if (!np)
+		np = of_find_compatible_node(NULL, NULL, "qcom,gunyah-hypervisor");
+	if (!np)
+		return;
+	of_node_put(np);
+	static_branch_enable(&gic_no_hw_retrigger);
+	pr_info("distributor emulated by the hypervisor: interrupt replays in software, not through GICD_ISPENDR\n");
+}
+
 static int __init gic_of_init(struct device_node *node, struct device_node *parent)
 {
 	phys_addr_t dist_phys_base;
@@ -2321,6 +2344,7 @@ static int __init gic_of_init(struct device_node *node, struct device_node *pare
 		goto out_unmap_rdist;
 
 	gic_populate_ppi_partitions(node);
+	gic_check_hypervisor();
 
 	if (static_branch_likely(&supports_deactivate_key))
 		gic_of_setup_kvm_info(node);

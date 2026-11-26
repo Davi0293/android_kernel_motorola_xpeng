@@ -13,6 +13,7 @@
  */
 
 #include <linux/irq.h>
+#include <linux/irq_work.h>
 #include <linux/module.h>
 #include <linux/random.h>
 #include <linux/interrupt.h>
@@ -47,14 +48,62 @@ static void resend_irqs(struct tasklet_struct *unused)
 /* Tasklet to handle resend: */
 static DECLARE_TASKLET(resend_tasklet, resend_irqs);
 
+/*
+ * xpeng: interrupts whose chips enforce hard irq context (the GIC and everything stacked on it) cannot be
+ * resent from the tasklet. When the hardware retrigger declines (gic_retrigger() under lahaina's hypervisor,
+ * where GICD_ISPENDR writes can stall it), replay them from a hard irq_work instead: run the handlers the
+ * way a flow handler would, without touching the chip (the interrupt was already acked and EOIed when it
+ * was first taken and found suspended/disabled).
+ */
+static HLIST_HEAD(irq_hardirq_resend_list);
+
+static void resend_irq_action(struct irq_desc *desc)
+{
+	raw_spin_lock(&desc->lock);
+	desc->istate &= ~(IRQS_REPLAY | IRQS_WAITING);
+	if (!desc->action || irqd_irq_disabled(&desc->irq_data) || irqd_irq_inprogress(&desc->irq_data) ||
+	    (desc->istate & IRQS_SUSPENDED)) {
+		/* keep it for the next enable/resume, as a flow handler would */
+		desc->istate |= IRQS_PENDING;
+		goto out;
+	}
+	kstat_incr_irqs_this_cpu(desc);
+	handle_irq_event(desc);
+out:
+	raw_spin_unlock(&desc->lock);
+}
+
+static void resend_irqs_hardirq(struct irq_work *work)
+{
+	struct irq_desc *desc;
+
+	raw_spin_lock(&irq_resend_lock);
+	while (!hlist_empty(&irq_hardirq_resend_list)) {
+		desc = hlist_entry(irq_hardirq_resend_list.first, struct irq_desc, resend_node);
+		hlist_del_init(&desc->resend_node);
+		raw_spin_unlock(&irq_resend_lock);
+		resend_irq_action(desc);
+		raw_spin_lock(&irq_resend_lock);
+	}
+	raw_spin_unlock(&irq_resend_lock);
+}
+
+static struct irq_work resend_hardirq_work = IRQ_WORK_INIT_HARD(resend_irqs_hardirq);
+
 static int irq_sw_resend(struct irq_desc *desc)
 {
 	/*
 	 * Validate whether this interrupt can be safely injected from
-	 * non interrupt context
+	 * non interrupt context; if not, replay it from hard irq context (xpeng)
 	 */
-	if (handle_enforce_irqctx(&desc->irq_data))
-		return -EINVAL;
+	if (handle_enforce_irqctx(&desc->irq_data)) {
+		raw_spin_lock(&irq_resend_lock);
+		if (hlist_unhashed(&desc->resend_node))
+			hlist_add_head(&desc->resend_node, &irq_hardirq_resend_list);
+		raw_spin_unlock(&irq_resend_lock);
+		irq_work_queue(&resend_hardirq_work);
+		return 0;
+	}
 
 	/*
 	 * If the interrupt is running in the thread context of the parent
