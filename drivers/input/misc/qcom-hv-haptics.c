@@ -733,6 +733,9 @@ struct haptics_play_info {
 	u32			length_us;
 	enum pattern_src	pattern_src;
 	bool			in_calibration;
+	u8			direct_amplitude;
+	bool			direct_deferred;
+	bool			direct_playing;
 };
 
 struct haptics_hw_config {
@@ -1698,10 +1701,25 @@ static int haptics_enable_autores(struct haptics_chip *chip, bool en)
 	return rc;
 }
 
+/*
+ * xpeng: DIRECT_PLAY effects scaled below this amplitude (of 255) are not
+ * driven: haptics_playback() defers them, haptics_set_gain_work() pauses a play
+ * turned down below it (Android starts a vibration before setting its
+ * amplitude, so a new effect begins at the previous one's) and starts or
+ * resumes one turned up again (fade-ins). An emulator's rumble streams 50 ms
+ * effects at 1/255 for minutes; nobody feels them, and after such streams the
+ * LRA ended up stuck (silent, also for Android's effects, until a knock on the
+ * phone). 0 disables the filter. (5.10: port-notes/haptics/HAPTICS.md)
+ */
+static unsigned int min_direct_amplitude = 8;
+module_param(min_direct_amplitude, uint, 0644);
+MODULE_PARM_DESC(min_direct_amplitude, "DIRECT_PLAY amplitude below which plays are deferred");
+
 static int haptics_set_direct_play(struct haptics_chip *chip, u8 amplitude)
 {
 	int rc;
 
+	chip->play.direct_amplitude = amplitude;
 	rc = haptics_write(chip, chip->ptn_addr_base,
 			HAP_PTN_DIRECT_PLAY_REG, &amplitude, 1);
 	if (rc < 0)
@@ -1818,9 +1836,10 @@ static bool is_swr_play_enabled(struct haptics_chip *chip)
 
 #define HBOOST_WAIT_READY_COUNT		100
 #define HBOOST_WAIT_READY_INTERVAL_US	200
+#define HBOOST_DTEST1_LATCHED_COUNT	10
 static int haptics_wait_hboost_ready(struct haptics_chip *chip)
 {
-	int i, rc;
+	int i, rc, latched = 0;
 	u8 val;
 
 	if (is_haptics_external_powered(chip))
@@ -1865,6 +1884,21 @@ static int haptics_wait_hboost_ready(struct haptics_chip *chip)
 					HAP_BOOST_STATUS4_REG, &val, 1);
 			if (!rc && !(val & BOOST_DTEST1_STATUS_BIT))
 				return 0;
+			/*
+			 * xpeng (PM8350B): after hbst_off_timer's PBS "VREG off",
+			 * DTEST1 sometimes stays latched with VREG_EN clear until
+			 * hBoost is enabled again (sampled: off within 2 ms, DTEST1
+			 * still set at the next request 1-3 s later), and every
+			 * effect uploaded meanwhile was dropped with -EBUSY. The
+			 * playback path enables hBoost in that state and plays
+			 * normally, so give DTEST1 a few polls to clear, then go on.
+			 */
+			if (!rc && ++latched >= HBOOST_DTEST1_LATCHED_COUNT) {
+				dev_dbg(chip->dev, "hBoost is off with DTEST1 latched, go on\n");
+				return 0;
+			}
+		} else {
+			latched = 0;
 		}
 
 		dev_dbg(chip->dev, "hBoost is busy, wait %d\n", i);
@@ -2150,6 +2184,29 @@ restore:
 		haptics_ignore_swr_play(chip, false);
 
 	return rc;
+}
+
+/*
+ * xpeng: stop a DIRECT_PLAY whose amplitude went below min_direct_amplitude, as
+ * haptics_enable_play(chip, false) but leaving hBoost alone (no off timer):
+ * haptics_set_gain_work() resumes it if the amplitude comes back up, and the
+ * effect's own stop still comes through haptics_erase().
+ */
+static int haptics_pause_direct_play(struct haptics_chip *chip)
+{
+	struct haptics_play_info *play = &chip->play;
+	u8 val = play->pattern_src;
+	int rc;
+
+	rc = haptics_open_loop_drive_config(chip, false);
+	if (rc < 0)
+		return rc;
+
+	if (play->brake && !play->brake->disabled)
+		val |= BRAKE_EN_BIT;
+
+	return haptics_write(chip, chip->cfg_addr_base,
+			HAP_CFG_SPMI_PLAY_REG, &val, 1);
 }
 
 static int haptics_set_brake(struct haptics_chip *chip, struct brake_cfg *brake)
@@ -2650,6 +2707,21 @@ static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
 	}
 
 	rc = haptics_set_direct_play(chip, amplitude);
+	if (rc < 0)
+		goto unlock;
+
+	/*
+	 * xpeng: Moto's 5.4 driver starts DIRECT_PLAY with 6 open-loop cycles
+	 * before auto resonance takes over; this driver leaves the 1-cycle reset
+	 * value there (it sets the delay only in its frequency-detection config).
+	 * A stream of near-zero effects (e.g. an emulator's rumble at 1/255) let
+	 * the LRA mass come to rest, the closed loop had no back-EMF to lock on
+	 * and every effect, Android's own too, stayed silent until a knock.
+	 */
+	rc = haptics_masked_write(chip, chip->cfg_addr_base,
+			HAP_CFG_AUTORES_CFG_REG, AUTORES_EN_DLY_MASK(chip),
+			(chip->hw_type >= HAP525_HV ? AUTORES_EN_DLY_7_CYCLES :
+				AUTORES_EN_DLY_6_CYCLES) << AUTORES_EN_DLY_SHIFT);
 	if (rc < 0)
 		goto unlock;
 
@@ -3303,11 +3375,26 @@ static int haptics_playback(struct input_dev *dev, int effect_id, int val)
 	struct haptics_chip *chip = input_get_drvdata(dev);
 
 	dev_dbg(chip->dev, "playback val = %d\n", val);
+	chip->play.direct_deferred = false;
+	chip->play.direct_playing = false;
 	if (!!val) {
+		int rc;
+
 		if (chip->config.measure_lra_impedance && chip->visense_enabled)
 			chip->pattern_start_time = ktime_get_boottime();
 
-		return haptics_enable_play(chip, true);
+		if (chip->play.pattern_src == DIRECT_PLAY &&
+				chip->play.direct_amplitude < min_direct_amplitude) {
+			dev_dbg(chip->dev, "defer near-zero direct play, amplitude %u\n",
+					chip->play.direct_amplitude);
+			chip->play.direct_deferred = true;
+			return 0;
+		}
+
+		rc = haptics_enable_play(chip, true);
+		if (!rc)
+			chip->play.direct_playing = chip->play.pattern_src == DIRECT_PLAY;
+		return rc;
 	}
 
 	return 0;
@@ -3395,6 +3482,8 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 	dev_dbg(chip->dev, "erase effect, really stop play\n");
 	cancel_work_sync(&chip->set_gain_work);
 	mutex_lock(&play->lock);
+	play->direct_deferred = false;
+	play->direct_playing = false;
 	cancel_delayed_work_sync(&chip->stop_work);
 	pattern_run_time = ktime_us_delta(ktime_get_boottime(), chip->pattern_start_time);
 	if ((play->pattern_src == FIFO) &&
@@ -3466,6 +3555,18 @@ static void haptics_set_gain_work(struct work_struct *work)
 
 		dev_dbg(chip->dev, "Set amplitude: %#x\n", amplitude);
 		haptics_set_direct_play(chip, (u8)amplitude);
+		/* near-zero filter, see min_direct_amplitude */
+		if (amplitude < min_direct_amplitude) {
+			if (play->direct_playing) {
+				play->direct_playing = false;
+				play->direct_deferred = true;
+				haptics_pause_direct_play(chip);
+			}
+		} else if (play->direct_deferred) {
+			play->direct_deferred = false;
+			if (!haptics_enable_play(chip, true))
+				play->direct_playing = true;
+		}
 		mutex_unlock(&play->lock);
 		return;
 	}
@@ -6285,6 +6386,64 @@ static int haptics_lpass_ssr_notifier(struct notifier_block *nb, unsigned long e
 	return NOTIFY_DONE;
 }
 
+/*
+ * xpeng: Moto's startup calibration check (5.10 "Add second cal solution" + "set
+ * default f0 if kernel calibration failed"; DT moto,cal_again,
+ * moto,lra-period-us-min/max). xpeng's XBL leaves no finished LRA calibration in
+ * SDAM (done bit clear), and haptics_get_closeloop_lra_period() then takes the
+ * auto-res error term (~110 us, 9 kHz) as the LRA period: DIRECT_PLAY whined
+ * instead of vibrating, auto resonance could not lock (AUTO_RES_ERROR) and the
+ * module wedged with "hboost is not ready" until a suspend or reboot. A period out
+ * of [min, max] is calibrated again here; if that fails too, the DT period
+ * (qcom,lra-period-us) and a manual RC clock calibration count are used.
+ */
+#define LRA_F0_CAL_COUNT		0x244
+static void haptics_moto_cal_again(struct haptics_chip *chip)
+{
+	struct device_node *node = chip->dev->of_node;
+	u32 t_min, t_max, f0_cal_count;
+	int rc;
+
+	if (!of_property_read_bool(node, "moto,cal_again"))
+		return;
+	if (of_property_read_u32(node, "moto,lra-period-us-min", &t_min) ||
+			of_property_read_u32(node, "moto,lra-period-us-max", &t_max)) {
+		dev_err(chip->dev, "moto,cal_again without moto,lra-period-us-min/max\n");
+		return;
+	}
+
+	dev_info(chip->dev, "XBL calibration: T_LRA %u us (%u Hz)\n", chip->config.cl_t_lra_us,
+			chip->config.cl_t_lra_us ? (u32)(USEC_PER_SEC / chip->config.cl_t_lra_us) : 0);
+	if (chip->config.cl_t_lra_us >= t_min && chip->config.cl_t_lra_us <= t_max)
+		return;
+
+	dev_info(chip->dev, "start-up calibration out of [%u, %u] us, calibrating again\n",
+			t_min, t_max);
+	rc = haptics_start_lra_calibrate(chip);
+	if (rc < 0)
+		dev_err(chip->dev, "calibration again failed, rc=%d\n", rc);
+	else
+		dev_info(chip->dev, "kernel calibration: T_LRA %u us (%u Hz)\n",
+				chip->config.cl_t_lra_us, chip->config.cl_t_lra_us ?
+				(u32)(USEC_PER_SEC / chip->config.cl_t_lra_us) : 0);
+	if (!rc && chip->config.cl_t_lra_us >= t_min && chip->config.cl_t_lra_us <= t_max)
+		return;
+
+	if (of_property_read_u32(node, "moto,lra-period-cal-count", &f0_cal_count) &&
+			of_property_read_u32(node, "qcom,lra-period-cal-count", &f0_cal_count))
+		f0_cal_count = LRA_F0_CAL_COUNT;
+	dev_warn(chip->dev, "all calibration failed: T_LRA %u us from DT, RC_CLK_CAL_COUNT %u\n",
+			chip->config.t_lra_us, f0_cal_count);
+	chip->config.cl_t_lra_us = chip->config.t_lra_us;
+	chip->config.rc_clk_cal_count = f0_cal_count;
+	rc = haptics_config_openloop_lra_period(chip, chip->config.cl_t_lra_us);
+	if (rc < 0)
+		dev_err(chip->dev, "set the DT LRA period failed, rc=%d\n", rc);
+	rc = haptics_set_manual_rc_clk_cal(chip);
+	if (rc < 0)
+		dev_err(chip->dev, "set the manual RC_CLK_CAL_COUNT failed, rc=%d\n", rc);
+}
+
 static int haptics_probe(struct platform_device *pdev)
 {
 	struct haptics_chip *chip;
@@ -6441,6 +6600,8 @@ static int haptics_probe(struct platform_device *pdev)
 	rc = haptics_create_debugfs(chip);
 	if (rc < 0)
 		dev_err(chip->dev, "Creating debugfs failed, rc=%d\n", rc);
+
+	haptics_moto_cal_again(chip);
 
 	haptics_runtime_autosuspend(chip);
 	phapchip = chip;
