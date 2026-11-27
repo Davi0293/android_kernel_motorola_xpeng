@@ -478,7 +478,7 @@ static int gdsc_disable(struct regulator_dev *rdev)
 	struct regulator_dev *parent_rdev;
 	uint32_t regval;
 	int i, ret = 0;
-	bool lock = false;
+	bool lock = false, hw_ctrl;
 
 	if (rdev->supply) {
 		parent_rdev = rdev->supply->rdev;
@@ -503,11 +503,25 @@ static int gdsc_disable(struct regulator_dev *rdev)
 		}
 	}
 
+	/*
+	 * xpeng (lahaina): the SDE RSC hands the MDSS core GDSC to HW control and
+	 * then drops its SW vote (sde_rsc_mode2_entry, display idle power collapse;
+	 * it never takes the vote back). Refusing that disable kept the GDSC's SW
+	 * vote and so its parent supply on for good: MMCX, and through the MMCX
+	 * supply-level chain MX and CX, so CX never collapsed and AOSS sleep never
+	 * happened in suspend (~47 mA standby instead of ~17 mA on 5.10, whose
+	 * driver had no such check). A GDSC with a plain SW collapse bit now drops
+	 * its SW vote under HW control as before, without polling the status: the
+	 * HW trigger owns the power state. Other kinds still return -EBUSY.
+	 */
 	regmap_read(sc->regmap, REG_OFFSET, &regval);
-	if (regval & HW_CONTROL_MASK) {
+	hw_ctrl = regval & HW_CONTROL_MASK;
+	if (hw_ctrl && (!sc->toggle_logic || sc->collapse_vote.regmap ||
+			(sc->skip_disable && !sc->bypass_skip_disable))) {
 		dev_warn(&rdev->dev, "Invalid Disable while %s is under HW control\n",
 				sc->rdesc.name);
-		return -EBUSY;
+		ret = -EBUSY;
+		goto done;
 	}
 
 	if (sc->clk_ctrl_count)
@@ -542,7 +556,9 @@ static int gdsc_disable(struct regulator_dev *rdev)
 		gdsc_mb(sc);
 		udelay(1);
 
-		if (sc->no_status_check_on_disable) {
+		if (hw_ctrl) {
+			/* the HW trigger decides when it really powers down */
+		} else if (sc->no_status_check_on_disable) {
 			/*
 			 * Add a short delay here to ensure that gdsc_enable
 			 * right after it was disabled does not put it in a
