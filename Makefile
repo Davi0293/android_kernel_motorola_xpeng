@@ -1143,15 +1143,17 @@ export MODULES_NSDEPS := $(extmod_prefix)modules.nsdeps
 
 PHONY += headers
 
-ext-mod-dir := ../sm8750-modules
+# xpeng (moto g200, lahaina): the modules repo is kernel/motorola/xpeng-modules. The UAPI headers the ROM's HALs
+# build against (headers_install) are those of the drivers this phone runs: the 5.4-era audio, video and camera
+# techpacks the LineageOS vendor blobs need (xpeng/techpack), 6.6 display-drivers and dataipa.
+ext-mod-dir := ../xpeng-modules
 ext-mod-dirs := \
-	$(ext-mod-dir)/qcom/opensource/audio-kernel \
+	$(ext-mod-dir)/xpeng/techpack/audio \
 	$(ext-mod-dir)/qcom/opensource/dataipa/drivers/platform/msm \
 	$(ext-mod-dir)/qcom/opensource/display-drivers \
- 	$(ext-mod-dir)/qcom/opensource/mm-sys-kernel/ubwcp \
- 	$(ext-mod-dir)/qcom/opensource/securemsm-kernel/smmu-proxy \
-	$(ext-mod-dir)/qcom/opensource/video-kernel \
-	$(ext-mod-dir)/nxp/opensource/driver
+	$(ext-mod-dir)/qcom/opensource/securemsm-kernel/smmu-proxy \
+	$(ext-mod-dir)/xpeng/techpack/video \
+	$(ext-mod-dir)/xpeng/techpack/camera
 ext-mod-dirs := $(subst $(srctree)/,,$(ext-mod-dirs))
 
 #Default location for installed headers
