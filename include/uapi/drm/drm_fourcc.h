@@ -738,6 +738,14 @@ extern "C" {
 #define DRM_FORMAT_MOD_QCOM_COMPRESSED	fourcc_mod_code(QCOM, 1)
 
 /*
+ * Downstream QTI display HAL modifiers (mirroring display/drm/sde_drm.h for
+ * sm8350 gralloc/SDM users that only include <drm/drm_fourcc.h>).
+ */
+#define DRM_FORMAT_MOD_QCOM_DX	fourcc_mod_code(QCOM, 0x2)
+#define DRM_FORMAT_MOD_QCOM_TIGHT	fourcc_mod_code(QCOM, 0x4)
+#define DRM_FORMAT_MOD_QCOM_TILE	fourcc_mod_code(QCOM, 0x8)
+
+/*
  * Qualcomm Tiled Format
  *
  * Similar to DRM_FORMAT_MOD_QCOM_COMPRESSED but not compressed.
