@@ -281,7 +281,15 @@ struct battery_chg_dev {
 	bool				initialized;
 	bool				notify_en;
 	bool				error_prop;
+	/*
+	 * xpeng: consecutive firmware rejections per battery property. lahaina's ADSP firmware
+	 * rejects the newer ones (charge_control_end_threshold, current_avg) on every read, which
+	 * health polls: after BATT_REJECTS_MAX in a row the property answers -ENODATA locally.
+	 */
+	u8				batt_rejects[BATT_PROP_MAX];
 };
+
+#define BATT_REJECTS_MAX	3
 
 static const int battery_prop_map[BATT_PROP_MAX] = {
 	[BATT_STATUS]		= POWER_SUPPLY_PROP_STATUS,
@@ -1387,7 +1395,15 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	if (prop_id < 0)
 		return prop_id;
 
+	if (bcdev->batt_rejects[prop_id] >= BATT_REJECTS_MAX)
+		return -ENODATA;
+
 	rc = read_property_id(bcdev, pst, prop_id);
+	if (rc == -ENODATA && bcdev->batt_rejects[prop_id] < BATT_REJECTS_MAX &&
+	    ++bcdev->batt_rejects[prop_id] == BATT_REJECTS_MAX)
+		pr_info("battery prop_id %d not supported by the firmware, no longer read\n", prop_id);
+	else if (!rc)
+		bcdev->batt_rejects[prop_id] = 0;
 	if (rc < 0)
 		return rc;
 
