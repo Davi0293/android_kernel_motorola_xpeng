@@ -140,9 +140,9 @@ static int sdpm_clk_device_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, sdpm_clk);
 
 	sdpm_clk->regmap = devm_ioremap_resource(dev, res);
-	if (!sdpm_clk->regmap) {
+	if (IS_ERR(sdpm_clk->regmap)) {
 		dev_err(dev, "Couldn't get regmap\n");
-		return -EINVAL;
+		return PTR_ERR(sdpm_clk->regmap);
 	}
 
 	ret = of_property_count_strings(dev_node, "clock-names");
@@ -168,6 +168,12 @@ static int sdpm_clk_device_probe(struct platform_device *pdev)
 	if (!sdpm_clk->clk_data)
 		return -ENOMEM;
 
+	/*
+	 * Pass 1: parse DT and acquire all clocks and regulators before
+	 * registering any notifiers. Registering notifiers before a later
+	 * -EPROBE_DEFER left dangling pointers into devm-freed clk_data,
+	 * causing a use-after-free panic in blocking_notifier_call_chain().
+	 */
 	for (idx = 0; idx < sdpm_clk->clk_ct; idx++) {
 		ret = of_property_read_string_index(dev_node, "clock-names",
 				idx, &sdpm_clk->clk_data[idx].clock_name);
@@ -188,35 +194,42 @@ static int sdpm_clk_device_probe(struct platform_device *pdev)
 					idx, ret);
 			return ret;
 		}
-		if (ret > CSR_MAX_VAL) {
+		if (csr > CSR_MAX_VAL) {
 			dev_err(dev, "Invalid CSR %d\n", csr);
 			return -EINVAL;
 		}
-		dev_dbg(dev, "SDPM clock:%s csr:%d initialized\n",
-				sdpm_clk->clk_data[idx].clock_name, csr);
 		sdpm_clk->clk_data[idx].csr_id = csr;
+
+		sdpm_clk->clk_data[idx].reg = devm_regulator_get(dev,
+					sdpm_clk->clk_data[idx].clock_name);
+		if (IS_ERR(sdpm_clk->clk_data[idx].reg)) {
+			ret = PTR_ERR(sdpm_clk->clk_data[idx].reg);
+			sdpm_clk->clk_data[idx].reg = NULL;
+			if (ret == -EPROBE_DEFER)
+				return ret;
+			dev_err(dev, "regulator:%s get err:%d\n",
+					sdpm_clk->clk_data[idx].clock_name,
+					ret);
+		}
+	}
+
+	/* Pass 2: all resources acquired; write initial CSRs and register notifiers. */
+	for (idx = 0; idx < sdpm_clk->clk_ct; idx++) {
+		dev_dbg(dev, "SDPM clock:%s csr:%d initialized\n",
+				sdpm_clk->clk_data[idx].clock_name,
+				sdpm_clk->clk_data[idx].csr_id);
 		sdpm_clk->clk_data[idx].sdpm_inst = sdpm_clk;
 		sdpm_clk->clk_data[idx].clk_rate_nb.notifier_call =
 			sdpm_clock_notifier;
 		sdpm_clk->clk_data[idx].last_freq = FREQ_HZ_TO_MHZ(
 				clk_get_rate(sdpm_clk->clk_data[idx].clk));
 		sdpm_clk->clk_data[idx].reg_enable = 1;
-		sdpm_clk->clk_data[idx].reg = NULL;
 		sdpm_csr_write(&sdpm_clk->clk_data[idx],
 				sdpm_clk->clk_data[idx].last_freq);
 		mutex_init(&sdpm_clk->clk_data[idx].sdpm_mutex);
 		clk_notifier_register(sdpm_clk->clk_data[idx].clk,
 					&sdpm_clk->clk_data[idx].clk_rate_nb);
-		sdpm_clk->clk_data[idx].reg = devm_regulator_get(dev,
-					sdpm_clk->clk_data[idx].clock_name);
-		if (IS_ERR(sdpm_clk->clk_data[idx].reg)) {
-			dev_err(dev, "regulator:%s get err:%ld\n",
-					sdpm_clk->clk_data[idx].clock_name,
-					PTR_ERR(sdpm_clk->clk_data[idx].reg));
-			if (PTR_ERR(sdpm_clk->clk_data[idx].reg)
-					== -EPROBE_DEFER)
-				return PTR_ERR(sdpm_clk->clk_data[idx].reg);
-		} else {
+		if (sdpm_clk->clk_data[idx].reg) {
 			sdpm_clk->clk_data[idx].reg_nb.notifier_call =
 				sdpm_reg_notifier;
 			regulator_register_notifier(
