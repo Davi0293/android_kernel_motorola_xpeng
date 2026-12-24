@@ -287,7 +287,39 @@ struct battery_chg_dev {
 	 * health polls: after BATT_REJECTS_MAX in a row the property answers -ENODATA locally.
 	 */
 	u8				batt_rejects[BATT_PROP_MAX];
+	/* RedMagic OS 12 compatibility state */
+	int				rm_charge_mode;
+	int				rm_cis_level;
+	int				rm_enable_otg;
 };
+
+struct qti_bc_bypass_ops {
+	int (*set_bypass)(bool enable);
+	int (*get_bypass)(void);
+};
+
+static DEFINE_MUTEX(qti_bc_bypass_lock);
+static struct qti_bc_bypass_ops qti_bc_bypass;
+
+int qti_bc_register_bypass_ops(int (*set_bypass)(bool enable),
+			       int (*get_bypass)(void))
+{
+	mutex_lock(&qti_bc_bypass_lock);
+	qti_bc_bypass.set_bypass = set_bypass;
+	qti_bc_bypass.get_bypass = get_bypass;
+	mutex_unlock(&qti_bc_bypass_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qti_bc_register_bypass_ops);
+
+void qti_bc_unregister_bypass_ops(void)
+{
+	mutex_lock(&qti_bc_bypass_lock);
+	qti_bc_bypass.set_bypass = NULL;
+	qti_bc_bypass.get_bypass = NULL;
+	mutex_unlock(&qti_bc_bypass_lock);
+}
+EXPORT_SYMBOL_GPL(qti_bc_unregister_bypass_ops);
 
 #define BATT_REJECTS_MAX	3
 
@@ -2314,6 +2346,194 @@ static ssize_t charging_enabled_show(const struct class *c,
 }
 static CLASS_ATTR_RW(charging_enabled);
 
+/* RedMagic OS 12 Charge Separation: 0 = bypass charging ON, 1 = normal charging */
+static ssize_t battery_charging_enabled_store(const struct class *c,
+					      const struct class_attribute *attr,
+					      const char *buf, size_t count)
+{
+	bool val;
+	int rc;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	mutex_lock(&qti_bc_bypass_lock);
+	if (qti_bc_bypass.set_bypass) {
+		rc = qti_bc_bypass.set_bypass(!val);
+		mutex_unlock(&qti_bc_bypass_lock);
+		return rc < 0 ? rc : count;
+	}
+	mutex_unlock(&qti_bc_bypass_lock);
+
+	return charging_enabled_store(c, attr, buf, count);
+}
+
+static ssize_t battery_charging_enabled_show(const struct class *c,
+					     const struct class_attribute *attr,
+					     char *buf)
+{
+	int bypass;
+
+	mutex_lock(&qti_bc_bypass_lock);
+	if (qti_bc_bypass.get_bypass) {
+		bypass = qti_bc_bypass.get_bypass();
+		mutex_unlock(&qti_bc_bypass_lock);
+		if (bypass >= 0)
+			return scnprintf(buf, PAGE_SIZE, "%d\n", !bypass);
+	} else {
+		mutex_unlock(&qti_bc_bypass_lock);
+	}
+
+	return charging_enabled_show(c, attr, buf);
+}
+static CLASS_ATTR_RW(battery_charging_enabled);
+
+static ssize_t charge_mode_store(const struct class *c,
+				 const struct class_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	bcdev->rm_charge_mode = val;
+	return count;
+}
+
+static ssize_t charge_mode_show(const struct class *c,
+				const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->rm_charge_mode);
+}
+static CLASS_ATTR_RW(charge_mode);
+
+static ssize_t cis_level_store(const struct class *c,
+			       const struct class_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	bcdev->rm_cis_level = val;
+	return count;
+}
+
+static ssize_t cis_level_show(const struct class *c,
+			      const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->rm_cis_level);
+}
+static CLASS_ATTR_RW(cis_level);
+
+static ssize_t enable_otg_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int val;
+
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	bcdev->rm_enable_otg = !!val;
+	return count;
+}
+
+static ssize_t enable_otg_show(const struct class *c,
+			       const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", bcdev->rm_enable_otg);
+}
+static CLASS_ATTR_RW(enable_otg);
+
+static ssize_t battery_cycle_show(const struct class *c,
+				  const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	int rc;
+
+	rc = read_property_id(bcdev, pst, BATT_CYCLE_COUNT);
+	if (rc < 0)
+		return scnprintf(buf, PAGE_SIZE, "0\n");
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", pst->prop[BATT_CYCLE_COUNT]);
+}
+static CLASS_ATTR_RO(battery_cycle);
+
+static ssize_t oem_charger_type_show(const struct class *c,
+				     const struct class_attribute *attr,
+				     char *buf)
+{
+	return usb_real_type_show(c, attr, buf);
+}
+static CLASS_ATTR_RO(oem_charger_type);
+
+#define QTI_RM_CONST_RO_ATTR(_name, _val)				\
+static ssize_t _name##_show(const struct class *c,			\
+			    const struct class_attribute *attr,		\
+			    char *buf)					\
+{									\
+	return scnprintf(buf, PAGE_SIZE, "%d\n", (_val));		\
+}									\
+static CLASS_ATTR_RO(_name)
+
+QTI_RM_CONST_RO_ATTR(cis_risc, 0);
+QTI_RM_CONST_RO_ATTR(cis_shortterm, 0);
+QTI_RM_CONST_RO_ATTR(deta_vbat_2s, 0);
+QTI_RM_CONST_RO_ATTR(expan_level, 0);
+QTI_RM_CONST_RO_ATTR(hsoh_time, 0);
+QTI_RM_CONST_RO_ATTR(soh_hltime, 0);
+QTI_RM_CONST_RO_ATTR(max_temp, 450);
+QTI_RM_CONST_RO_ATTR(skin_temp, 250);
+QTI_RM_CONST_RO_ATTR(rsoc_full, 100);
+QTI_RM_CONST_RO_ATTR(ssoc_full, 100);
+QTI_RM_CONST_RO_ATTR(wls_boost_state, 0);
+
+static ssize_t reset_sohinfo_show(const struct class *c,
+				  const struct class_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "0\n");
+}
+static ssize_t reset_sohinfo_store(const struct class *c,
+				   const struct class_attribute *attr,
+				   const char *buf, size_t count)
+{
+	return count;
+}
+static CLASS_ATTR_RW(reset_sohinfo);
+
+static ssize_t wls_en_show(const struct class *c,
+			   const struct class_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "0\n");
+}
+static ssize_t wls_en_store(const struct class *c,
+			    const struct class_attribute *attr,
+			    const char *buf, size_t count)
+{
+	return count;
+}
+static CLASS_ATTR_RW(wls_en);
+
 static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
 	&class_attr_resistance.attr,
@@ -2336,6 +2556,25 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
 	&class_attr_charging_enabled.attr,
+	&class_attr_battery_charging_enabled.attr,
+	&class_attr_charge_mode.attr,
+	&class_attr_cis_level.attr,
+	&class_attr_cis_risc.attr,
+	&class_attr_cis_shortterm.attr,
+	&class_attr_battery_cycle.attr,
+	&class_attr_enable_otg.attr,
+	&class_attr_oem_charger_type.attr,
+	&class_attr_deta_vbat_2s.attr,
+	&class_attr_expan_level.attr,
+	&class_attr_hsoh_time.attr,
+	&class_attr_soh_hltime.attr,
+	&class_attr_max_temp.attr,
+	&class_attr_skin_temp.attr,
+	&class_attr_rsoc_full.attr,
+	&class_attr_ssoc_full.attr,
+	&class_attr_reset_sohinfo.attr,
+	&class_attr_wls_en.attr,
+	&class_attr_wls_boost_state.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class);
