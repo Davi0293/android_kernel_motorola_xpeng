@@ -381,7 +381,7 @@ static ssize_t gpio_keys_store_GamekeyStatus(struct device *dev,
 
 	ddata->rm_gamekey_status = val;
 	if (ddata->input) {
-		input_event(ddata->input, EV_SW, SW_PEN_INSERTED, val ? 1 : 0);
+		input_event(ddata->input, EV_SW, SW_KEYPAD_SLIDE, val ? 1 : 0);
 		input_sync(ddata->input);
 	}
 
@@ -420,7 +420,7 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 
 	/*
 	 * RedMagic OS 12: repurpose xpeng's physical Assistant side button as a
-	 * toggleable hardware Game Space switch (EV_SW / SW_PEN_INSERTED).
+	 * toggleable hardware Game Space switch (EV_SW / SW_KEYPAD_SLIDE).
 	 */
 	if (type == EV_KEY && *bdata->code == KEY_ASSISTANT) {
 		struct gpio_keys_drvdata *ddata = input_get_drvdata(input);
@@ -428,7 +428,7 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 
 		if (pressed && !bdata->rm_prev_assist_state) {
 			ddata->rm_gamekey_status = !ddata->rm_gamekey_status;
-			input_event(input, EV_SW, SW_PEN_INSERTED,
+			input_event(input, EV_SW, SW_KEYPAD_SLIDE,
 				    ddata->rm_gamekey_status ? 1 : 0);
 		}
 		bdata->rm_prev_assist_state = pressed;
@@ -704,7 +704,7 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 	*bdata->code = button->code;
 	input_set_capability(input, button->type ?: EV_KEY, *bdata->code);
 	if ((button->type ?: EV_KEY) == EV_KEY && *bdata->code == KEY_ASSISTANT)
-		input_set_capability(input, EV_SW, SW_PEN_INSERTED);
+		input_set_capability(input, EV_SW, SW_KEYPAD_SLIDE);
 
 	/*
 	 * Install custom action to cancel release timer and
@@ -746,7 +746,7 @@ static void gpio_keys_report_state(struct gpio_keys_drvdata *ddata)
 			continue;
 		if ((bdata->button->type ?: EV_KEY) == EV_KEY &&
 		    *bdata->code == KEY_ASSISTANT) {
-			input_event(input, EV_SW, SW_PEN_INSERTED,
+			input_event(input, EV_SW, SW_KEYPAD_SLIDE,
 				    ddata->rm_gamekey_status ? 1 : 0);
 			continue;
 		}
