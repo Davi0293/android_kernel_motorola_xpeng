@@ -1323,10 +1323,14 @@ static int dpcm_be_connect(struct snd_soc_pcm_runtime *fe,
 			__func__);
 		return -EINVAL;
 	}
-	if (fe_substream->pcm->nonatomic && !be_substream->pcm->nonatomic) {
-		dev_dbg(be->dev, "FE is nonatomic but BE is not, forcing BE as nonatomic\n");
-		be_substream->pcm->nonatomic = 1;
-	}
+	/*
+	 * xpeng: a nonatomic FE does not make the BE nonatomic here. Nothing would
+	 * ever clear the flag again, so one no-irq stream (msm-pcm-dsp-noirq, its
+	 * trigger sleeps) would keep every other FE off the speaker until a reboot,
+	 * and the two kinds could never play together. The BE triggers don't sleep,
+	 * they already run under the spinlock of the atomic FEs: the FE's mutex
+	 * outside and the BE's spinlock inside is fine.
+	 */
 
 	dpcm = kzalloc(sizeof(struct snd_soc_dpcm), GFP_KERNEL);
 	if (!dpcm)
