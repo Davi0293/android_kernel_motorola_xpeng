@@ -48,6 +48,7 @@
 #define LLCC_LB_CNT_SHIFT             28
 
 #define MAX_CAP_TO_BYTES(n)           (n * SZ_1K)
+#define GPU_SLICE_ID                  12
 #define LLCC_TRP_ACT_CTRLn(n)         (n * SZ_4K)
 #define LLCC_TRP_ACT_CLEARn(n)        (8 + n * SZ_4K)
 #define LLCC_TRP_STATUSn(n)           (4 + n * SZ_4K)
@@ -1096,6 +1097,11 @@ static int llcc_update_act_ctrl(u32 sid,
 	return ret;
 }
 
+/* All of it: the GPU is fastest that way, and it holds the slice only while it is powered */
+static unsigned int gpu_max_cap = 3072;
+module_param(gpu_max_cap, uint, 0600);
+MODULE_PARM_DESC(gpu_max_cap, "KB of LLCC the GPU may use, from its next power up on (0: as in the slice table)");
+
 /**
  * llcc_slice_activate - Activate the llcc slice
  * @desc: Pointer to llcc slice descriptor
@@ -1125,6 +1131,13 @@ int llcc_slice_activate(struct llcc_slice_desc *desc)
 		mutex_unlock(&drv_data->lock);
 		return 0;
 	}
+
+	if (gpu_max_cap && desc->slice_id == GPU_SLICE_ID)
+		regmap_update_bits(drv_data->bcast_regmap,
+				   LLCC_TRP_ATTR1_CFGn(desc->slice_id),
+				   GENMASK(31, ATTR1_MAX_CAP_SHIFT),
+				   (MAX_CAP_TO_BYTES(gpu_max_cap) / drv_data->num_banks
+				    >> CACHE_LINE_SIZE_SHIFT) << ATTR1_MAX_CAP_SHIFT);
 
 	act_ctrl_val = ACT_CTRL_OPCODE_ACTIVATE << ACT_CTRL_OPCODE_SHIFT;
 
