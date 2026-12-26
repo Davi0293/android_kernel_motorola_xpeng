@@ -35,9 +35,21 @@
 #define QCOM_IOMMU_ATOS_TRANS_DEFAULT	(0U)
 
 #ifndef IOMMU_SYS_CACHE
-/* Attributes are not supported, so render them ineffective. */
-#define IOMMU_SYS_CACHE		(0)
-#define IOMMU_SYS_CACHE_NWA	(0)
+/*
+ * Page attributes for the system cache (LLCC), outer cacheable with and without
+ * write allocate. qcom-io-pgtable-arm.c knows both, and kgsl asks for the second
+ * on A6xx. With 0 here every GPU page was non-cacheable, so the GPU went past
+ * its active LLCC slice to DRAM. The core IOMMU code uses bits 0 to 5.
+ */
+#define IOMMU_SYS_CACHE		(1 << 6)
+#define IOMMU_SYS_CACHE_NWA	(1 << 7)
+/*
+ * Not shareable: for system cache pages of a device that must not look into the
+ * CPU caches. The GPU's SMMU does look there for outer shareable write-back
+ * pages, and then finds stale lines (the zeros of clear_highpage()) in place of
+ * what the CPU wrote to the same page through a write-combined mapping.
+ */
+#define IOMMU_SYS_CACHE_NSH	(1 << 8)
 #endif
 
 /* vendor iommu fault flags */
