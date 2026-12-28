@@ -296,6 +296,7 @@ struct battery_chg_dev {
 struct qti_bc_bypass_ops {
 	int (*set_bypass)(bool enable);
 	int (*get_bypass)(void);
+	int (*get_oem_chg_type)(void);
 };
 
 static DEFINE_MUTEX(qti_bc_bypass_lock);
@@ -320,6 +321,23 @@ void qti_bc_unregister_bypass_ops(void)
 	mutex_unlock(&qti_bc_bypass_lock);
 }
 EXPORT_SYMBOL_GPL(qti_bc_unregister_bypass_ops);
+
+int qti_bc_register_oem_chg_type_op(int (*get_oem_chg_type)(void))
+{
+	mutex_lock(&qti_bc_bypass_lock);
+	qti_bc_bypass.get_oem_chg_type = get_oem_chg_type;
+	mutex_unlock(&qti_bc_bypass_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qti_bc_register_oem_chg_type_op);
+
+void qti_bc_unregister_oem_chg_type_op(void)
+{
+	mutex_lock(&qti_bc_bypass_lock);
+	qti_bc_bypass.get_oem_chg_type = NULL;
+	mutex_unlock(&qti_bc_bypass_lock);
+}
+EXPORT_SYMBOL_GPL(qti_bc_unregister_oem_chg_type_op);
 
 #define BATT_REJECTS_MAX	3
 
@@ -2483,7 +2501,14 @@ static ssize_t oem_charger_type_show(const struct class *c,
 				     const struct class_attribute *attr,
 				     char *buf)
 {
-	return usb_real_type_show(c, attr, buf);
+	int type = 0;
+
+	mutex_lock(&qti_bc_bypass_lock);
+	if (qti_bc_bypass.get_oem_chg_type)
+		type = qti_bc_bypass.get_oem_chg_type();
+	mutex_unlock(&qti_bc_bypass_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", type);
 }
 static CLASS_ATTR_RO(oem_charger_type);
 
